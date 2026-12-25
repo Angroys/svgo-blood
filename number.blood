@@ -1,0 +1,155 @@
+/// Reading and writing the numbers that SVG attributes hold.
+namespace svgo
+
+priv const POW10: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+    1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0,
+    10000000000000000000.0, 100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// The most fraction digits written through integers; more go through the shortest exact form.
+priv const INT_DIGITS: u64 = 12
+
+pub fn pow10(d: u64) -> f64 { POW10[if d > 22 { 22 } else { d }] }
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Reads one number at `at` and moves `at` past it. A number needs a digit after its point, and
+/// an exponent needs a digit; `.None` leaves `at` alone.
+pub fn read_num(b: [u8], mut at: u64) -> Option<f64> {
+    let n: u64 = b.len()
+    let i: u64 = at
+    let neg: bool = false
+    if i < n && (b[i] == '-' || b[i] == '+') {
+        neg = b[i] == '-'
+        i += 1
+    }
+    let first: u64 = i
+    let mant: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    while i < n && is_digit(b[i]) {
+        if digits < 18 { mant = mant * 10 + (b[i] - '0').to_u64() }
+        digits += 1
+        i += 1
+    }
+    if i < n && b[i] == '.' {
+        i += 1
+        let start: u64 = i
+        while i < n && is_digit(b[i]) {
+            if digits < 18 { mant = mant * 10 + (b[i] - '0').to_u64() }
+            digits += 1
+            i += 1
+        }
+        frac = i - start
+        if frac == 0 { return .None }
+    }
+    if digits == 0 { return .None }
+    let has_exp: bool = false
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        let j: u64 = i + 1
+        if j < n && (b[j] == '-' || b[j] == '+') { j += 1 }
+        if j < n && is_digit(b[j]) {
+            while j < n && is_digit(b[j]) { j += 1 }
+            i = j
+            has_exp = true
+        }
+    }
+    let v: f64 = if !has_exp && digits <= 15 {
+        mant.to_f64() / pow10(frac)
+    } else {
+        std.num.parse_f64_bytes(b[first..i]) ?? std.f64.from_bits(0x7ff8000000000000)
+    }
+    if !v.is_finite() { return .None }
+    at = i
+    .Some(if neg { 0.0 - v } else { v })
+}
+
+/// Rounds half up, as JavaScript's `Math.round` does.
+pub fn round_half_up(x: f64) -> f64 { (x + 0.5).floor() }
+
+/// `x` rounded to `d` fraction digits.
+pub fn to_fixed(x: f64, d: u64) -> f64 {
+    let p: f64 = pow10(d)
+    round_half_up(x * p) / p
+}
+
+/// `x` rounded to `d` fraction digits, halves away from zero.
+pub fn to_fixed_away(x: f64, d: u64) -> f64 {
+    if x < 0.0 { 0.0 - to_fixed(0.0 - x, d) } else { to_fixed(x, d) }
+}
+
+pub fn is_whole(x: f64) -> bool { x.floor() == x }
+
+/// Appends `x` with at most `d` fraction digits and no needless zeros: `.5`, `-3`, `12.25`.
+pub fn push_num(mut out: std.bytes.Bytes, x: f64, d: u64) {
+    let a: f64 = x.abs()
+    let scaled: f64 = a * pow10(d) + 0.5
+    if d > INT_DIGITS || scaled >= 9000000000000000.0 {
+        push_long(mut out, x)
+        return
+    }
+    let n: u64 = scaled.to_u64()
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let unit: u64 = pow10(d).to_u64()
+    let whole: u64 = n / unit
+    let rest: u64 = n % unit
+    if whole > 0 { out.push_u64(whole) }
+    if rest == 0 { return }
+    out.push_byte('.')
+    let place: u64 = unit / 10
+    while rest > 0 {
+        let q: u64 = rest / place
+        out.push_byte('0' + q.to_u8())
+        rest -= q * place
+        place = place / 10
+    }
+}
+
+/// The shortest text that reads back as exactly `x`, without a leading zero.
+priv fn push_long(mut out: std.bytes.Bytes, x: f64) {
+    if x == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x.abs())
+    if x < 0.0 { out.push_byte('-') }
+    if s.starts_with("0.") { out.push_str(s[1..]) } else { out.push_str(s) }
+}
+
+/// One number as text.
+pub fn num_text(x: f64, d: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_num(mut out, x, d)
+    out.to_str() ?? ""
+}
+
+/// Every number in a list split by spaces and commas, or `.None` when it holds anything else.
+pub fn read_list(b: [u8]) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    let n: u64 = b.len()
+    let comma: bool = false
+    while i < n {
+        if is_space(b[i]) {
+            i += 1
+        } else if b[i] == ',' {
+            if comma || out.is_empty() { return .None }
+            comma = true
+            i += 1
+        } else {
+            if read_num(b, mut i) is .Some(v) { out.push(v) } else { return .None }
+            comma = false
+        }
+    }
+    if comma { return .None }
+    .Some(out)
+}

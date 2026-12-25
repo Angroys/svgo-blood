@@ -1,0 +1,92 @@
+namespace svgo
+
+priv const HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+
+/// What is left of `body` inside a plain root element.
+priv fn body_of(body: str) -> str {
+    let out: str = try { optimize("$HEAD$body</svg>", Settings {})? } catch { BadXml { why, .. } => return "error: $why" }
+    if out.ends_with("/>") { return "" }
+    out[HEAD.len()..out.len() - 6].clone()
+}
+
+priv fn whole(src: str) -> str { try { optimize(src, Settings {})? } catch { BadXml { why, .. } => "error: $why" } }
+
+test "comments, prologue, metadata and editor data go" {
+    let src: str = "<?xml version=\"1.0\"?><!DOCTYPE svg><!-- a --><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\" inkscape:version=\"1\"><metadata>x</metadata><inkscape:grid/><rect width=\"5\" height=\"5\"/></svg>"
+    assert whole(src) == "$HEAD<rect width=\"5\" height=\"5\"/></svg>"
+    assert body_of("<!--! licence --><g id=\"a\"/>").starts_with("<!--! licence -->")
+}
+
+test "defaults go, unless they undo something inherited" {
+    assert body_of("<path d=\"M0 0h1\" stroke=\"none\" opacity=\"1\"/>") == "<path d=\"M0 0h1\"/>"
+    let kept: str = "<g stroke=\"red\"><path stroke=\"none\" d=\"M0 0h1v1\"/></g>"
+    assert body_of(kept) == kept
+    assert body_of("<rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/>") == "<rect width=\"5\" height=\"5\"/>"
+}
+
+test "a default stays where use can bring in another value" {
+    let kept: str = "<path id=\"a\" fill=\"#000\" d=\"M0 0h1v1\"/><use href=\"#a\" fill=\"red\"/>"
+    assert body_of(kept) == kept
+}
+
+test "defaults stay inside a mask, as some renderers let it inherit" {
+    let kept: str = "<mask id=\"k\"><circle r=\"9\" fill=\"#000\"/></mask><rect width=\"9\" height=\"9\" fill=\"red\" mask=\"url(#k)\"/>"
+    assert body_of(kept) == kept
+}
+
+test "a style sheet stops what it could undo" {
+    let kept: str = "<style>path{fill:red}</style><path fill=\"#000\" d=\"M0 0h1v1\"/>"
+    assert body_of(kept).contains("fill=\"#000\"")
+}
+
+test "colours, numbers and ellipses become short" {
+    assert body_of("<ellipse cx=\"1.23456\" cy=\"5px\" rx=\"2.0\" ry=\"2\" fill=\"rgb(255, 0, 0)\"/>") == "<circle cx=\"1.235\" cy=\"5\" fill=\"red\" r=\"2\"/>"
+}
+
+test "empty things go, but not what is referred to or drawn" {
+    assert body_of("<g><g/></g><defs/><text/>") == ""
+    let pattern: str = "<pattern id=\"p\"/><rect width=\"5\" height=\"5\" fill=\"url(#p)\"/>"
+    assert body_of(pattern) == pattern
+    let filtered: str = "<g filter=\"url(#f)\"/>"
+    assert body_of(filtered) == filtered
+}
+
+test "white space in text stays" {
+    let kept: str = "<text>a <tspan>b</tspan> <a href=\"x\"> c </a></text>"
+    assert body_of(kept) == kept
+}
+
+test "an image shown much enlarged keeps more digits" {
+    let src: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\" viewBox=\"0 0 1 1\"><path d=\"M0.12345678 0.5h0.25v0.25z\"/></svg>"
+    assert whole(src).contains("M.1235.5h")
+    let given: str = try { optimize(src, Settings { digits: .Some(2) })? } catch { BadXml { why, .. } => why }
+    assert given.contains("M.12.5h")
+}
+
+test "scripts and animated shapes are left alone" {
+    let kept: str = "<path d=\"M 0 0 L 10 10\"><animate attributeName=\"d\" to=\"M 1 1 L 10 10\"/></path>"
+    assert body_of(kept) == kept
+}
+
+test "bad path data stays as it was" {
+    let kept: str = "<path d=\"M 1 1 L 5 oops\"/>"
+    assert body_of(kept) == kept
+}
+
+test "the result is never longer, and a second run changes nothing" {
+    let src: str = "$HEAD<path fill=\"rgb(1,2,3)\" d=\"M 1.5 1.5 C 1.5 4 4 4 4 1.5 S 9 9 1 1 Z\"/></svg>"
+    let one: str = whole(src)
+    assert one.len() < src.len()
+    assert whole(one) == one
+}
+
+test "pretty output has an element on each line" {
+    let s: Settings = Settings { write: WriteOptions { pretty: true, indent: 2, final_newline: true } }
+    let out: str = try { optimize("<svg><g id=\"a\"><rect width=\"1\" height=\"1\"/></g></svg>", s)? } catch { BadXml { why, .. } => why }
+    assert out == "<svg>\n  <g id=\"a\">\n    <rect width=\"1\" height=\"1\"/>\n  </g>\n</svg>\n"
+}
+
+test "broken files are refused" {
+    assert whole("<svg><g></svg>").starts_with("error: ")
+    assert whole("").starts_with("error: ")
+}

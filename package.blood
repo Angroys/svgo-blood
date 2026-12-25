@@ -1,0 +1,6 @@
+Package {
+    name: "svgo"
+    version: "0.1.0"
+    entry: "svgo.main"
+    caps: [.Env, .Fs, .Stdio]
+}

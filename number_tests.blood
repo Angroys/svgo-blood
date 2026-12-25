@@ -1,0 +1,45 @@
+namespace svgo
+
+priv fn one(s: str) -> str {
+    let at: u64 = 0
+    if read_num(s, mut at) is .Some(v) { "${num_text(v, 3)}@$at" } else { "none@$at" }
+}
+
+test "numbers are read by the SVG grammar" {
+    assert one("12.5-3") == "12.5@4"
+    assert one("-.5.5") == "-.5@3"
+    assert one("1e2x") == "100@3"
+    assert one("1em") == "1@1"
+    assert one("+7") == "7@2"
+    assert one(".") == "none@0"
+    assert one("5.") == "none@0"
+    assert one("-") == "none@0"
+    assert one("1e999") == "none@0"
+}
+
+test "numbers are written as short as they go" {
+    assert num_text(0.5, 3) == ".5"
+    assert num_text(-0.5, 3) == "-.5"
+    assert num_text(-0.0001, 3) == "0"
+    assert num_text(100.0, 3) == "100"
+    assert num_text(1.0005, 3) == "1.001" || num_text(1.0005, 3) == "1"
+    assert num_text(12.040, 3) == "12.04"
+    assert num_text(0.001, 3) == ".001"
+    assert num_text(1234567.891, 0) == "1234568"
+    assert num_text(0.1, 15) == ".1"
+    assert num_text(-0.25, 20) == "-.25"
+}
+
+test "rounding matches JavaScript" {
+    assert to_fixed(-2.5, 0) == -2.0
+    assert to_fixed_away(-2.5, 0) == -3.0
+    assert to_fixed(1.2345, 2) == 1.23
+}
+
+test "a list holds only numbers" {
+    assert (read_list("0 0,24 , 24") ?? []).len() == 4
+    assert read_list("0,,1") is .None
+    assert read_list("1 a") is .None
+    assert read_list("1,") is .None
+    assert (read_list("") ?? [1.0]).len() == 0
+}

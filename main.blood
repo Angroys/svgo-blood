@@ -1,0 +1,329 @@
+/// The command line of `svgo-blood`.
+namespace svgo
+
+priv const VERSION: str = "svgo-blood 0.1.0"
+
+priv const HELP: str = "Usage: svgo-blood [OPTIONS] [INPUT...]\n\nMakes SVG files smaller without changing how they look.\n\n  -i, --input INPUT...    files to optimize, or - for standard input\n  -s, --string STRING     optimize this text\n  -f, --folder FOLDER     optimize every *.svg file in a folder\n  -r, --recursive         with --folder: include the folders inside it\n  -o, --output OUTPUT...  where to write: files, a folder, or - for standard output\n                          (default: over the input)\n  -p, --precision N       fraction digits to keep, 0 to 20 (default: 3, more if the\n                          image is shown much enlarged)\n      --multipass         repeat until nothing more is saved\n      --pretty            put each element on its own line\n      --indent N          spaces per level with --pretty (default: 4)\n      --final-newline     end the output with a line break\n  -q, --quiet             print errors only\n      --show-plugins      list what is done to a file\n  -h, --help              show this help\n  -v, --version           show the version\n"
+
+priv const PLUGINS: str = "removeDoctype\nremoveXMLProcInst\nremoveComments\nremoveMetadata\nremoveEditorsNSData\ncleanupAttrs\ncleanupNumericValues\nconvertColors\nremoveUnknownsAndDefaults (default and inherited values only)\nremoveNonInheritableGroupAttrs\ncleanupEnableBackground\nremoveEmptyText\nconvertEllipseToCircle\nconvertPathData (without applying transforms)\nremoveEmptyAttrs\nremoveEmptyContainers\nremoveUnusedNS\nremoveDesc\n"
+
+priv struct Request {
+    inputs: Vec<str> = []
+    outputs: Vec<str> = []
+    folder: Option<str> = .None
+    text: Option<str> = .None
+    recursive: bool = false
+    quiet: bool = false
+    show: Option<str> = .None
+    settings: Settings = Settings {}
+}
+
+/// A command line that can't be used, and why.
+priv struct BadUsage { why: str }
+
+priv struct Job {
+    from: str
+    to: str
+}
+
+priv fn whole_number(option: str, s: str) -> u64 fails { BadUsage } {
+    try { std.num.parse_u64(s)? } catch { _ => fail BadUsage { why: "$option needs a whole number, not `$s`" } }
+}
+
+/// The value that follows option `args[i]`.
+priv fn value_after(args: Vec<str>, i: u64) -> str fails { BadUsage } {
+    if i + 1 >= args.len() { fail BadUsage { why: "${args[i]} needs a value" } }
+    args[i + 1].clone()
+}
+
+/// Splits `-rq`, `-p2` and `--precision=2` into the words they stand for.
+priv fn split_words(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let literal: bool = false
+    for w in raw {
+        let b: [u8] = w
+        if literal || b.len() < 3 || b[0] != '-' {
+            if w == "--" { literal = true }
+            out.push(w.clone())
+        } else if b[1] == '-' {
+            let at: u64 = std.bytes.find_byte(b, 0, b.len(), '=')
+            if at < b.len() {
+                out.push(cut(w, 0, at))
+                out.push(cut(w, at + 1, b.len()))
+            } else {
+                out.push(w.clone())
+            }
+        } else {
+            let k: u64 = 1
+            while k < b.len() {
+                let c: u8 = b[k]
+                if c >= 128 { break }
+                out.push("-${cut(w, k, k + 1)}")
+                k += 1
+                let takes: bool = c == 'i' || c == 's' || c == 'f' || c == 'o' || c == 'p'
+                if takes && k < b.len() {
+                    out.push(cut(w, k, b.len()))
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_args(raw: Vec<str>) -> Request fails { BadUsage } {
+    let args: Vec<str> = split_words(raw)
+    let q: Request = Request {}
+    let indent: u64 = 4
+    // Which list the next plain word joins.
+    let to_output: bool = false
+    let literal: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let w: str = args[i].clone()
+        let step: u64 = 1
+        if literal || w == "-" || !w.starts_with("-") {
+            if to_output { q.outputs.push(move w) } else { q.inputs.push(move w) }
+            i += 1
+            continue
+        }
+        match w {
+            "--" => {
+                literal = true
+                to_output = false
+            },
+            "-i" | "--input" => {
+                q.inputs.push(value_after(args, i)?)
+                to_output = false
+                step = 2
+            },
+            "-o" | "--output" => {
+                q.outputs.push(value_after(args, i)?)
+                to_output = true
+                step = 2
+            },
+            "-s" | "--string" => {
+                q.text = .Some(value_after(args, i)?)
+                step = 2
+            },
+            "-f" | "--folder" => {
+                q.folder = .Some(value_after(args, i)?)
+                step = 2
+            },
+            "-p" | "--precision" => {
+                q.settings.digits = .Some(std.num.min(whole_number(w, value_after(args, i)?)?, 20))
+                step = 2
+            },
+            "--indent" => {
+                indent = std.num.min(whole_number(w, value_after(args, i)?)?, 64)
+                step = 2
+            },
+            "-r" | "--recursive" => { q.recursive = true },
+            "-q" | "--quiet" => { q.quiet = true },
+            "--multipass" => { q.settings.multipass = true },
+            "--pretty" => { q.settings.write.pretty = true },
+            "--final-newline" => { q.settings.write.final_newline = true },
+            "--no-color" => (),
+            "--show-plugins" => { q.show = .Some(PLUGINS) },
+            "-h" | "--help" => { q.show = .Some(HELP) },
+            "-v" | "--version" => { q.show = .Some("$VERSION\n") },
+            _ => fail BadUsage { why: "unknown option $w" },
+        }
+        if step == 2 && w != "-i" && w != "--input" && w != "-o" && w != "--output" { to_output = false }
+        i += step
+    }
+    q.settings.write.indent = indent
+    q
+}
+
+priv fn complain(why: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("svgo-blood: $why") }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn base_name(path: str) -> str {
+    let b: [u8] = path
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' { from = i + 1 }
+    }
+    cut(path, from, path.len())
+}
+
+/// Adds every SVG file in `dir`. A symbolic link to a folder is not followed.
+priv fn list_folder(dir: str, to: str, recursive: bool, mut jobs: Vec<Job>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.kind != .Dir && lower(e.name).ends_with(".svg") {
+            jobs.push(Job { from: std.path.join(dir, e.name), to: if to == "-" { "-" } else { std.path.join(to, e.name) } })
+        }
+    }
+    if !recursive { return }
+    for e in entries {
+        if e.kind == .Dir {
+            let sub: str = if to == "-" { "-" } else { std.path.join(to, e.name) }
+            list_folder(std.path.join(dir, e.name), sub, true, mut jobs)?
+        }
+    }
+}
+
+/// The line and column of byte `at`, both from 1.
+priv fn line_col(text: str, at: u64) -> str {
+    let b: [u8] = text
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..std.num.min(at, b.len()) {
+        if b[i] == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    "$line:${std.num.min(at, b.len()) - from + 1}"
+}
+
+/// `n` bytes in KiB with up to three fraction digits.
+priv fn kib(n: u64) -> str {
+    let t: str = num_text(n.to_f64() / 1024.0, 3)
+    if t.starts_with(".") { "0$t KiB" } else { "$t KiB" }
+}
+
+priv fn saving(before: u64, after: u64) -> str {
+    let part: f64 = if before == 0 { 0.0 } else { 100.0 - after.to_f64() * 100.0 / before.to_f64() }
+    let t: str = num_text(part.abs(), 1)
+    let lead: str = if t.starts_with(".") { "0" } else { "" }
+    "${kib(before)} ${if part < 0.0 { "+" } else { "-" }} $lead$t% = ${kib(after)}"
+}
+
+/// Optimizes `text` and writes the result to `to`. Answers whether it worked.
+priv fn finish(text: str, from: str, to: str, q: Request) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let label: str = if from.is_empty() { "<input>" } else { from.clone() }
+    let out: str = try { optimize(text, q.settings)? } catch {
+        BadXml { at, why } => {
+            complain("$label:${line_col(text, at)}: $why")
+            return false
+        },
+    }
+    try {
+        if to == "-" {
+            std.sys.Stdio.write_out(out)?
+            return true
+        }
+        if to != from || out != text {
+            let dir: str = std.path.parent(to) ?? ""
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+            write_file(to, out)?
+        }
+        if !q.quiet {
+            let head: str = if from.is_empty() { "" } else { "${base_name(from)}: " }
+            std.sys.Stdio.write_out("$head${saving(text.len(), out.len())}\n")?
+        }
+        true
+    } catch {
+        std.sys.IoError { path, kind } => {
+            complain("$path: $kind")
+            false
+        },
+    }
+}
+
+/// Replaces `path` in one step, so a failure can't leave half a file. A link keeps pointing at
+/// its file.
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real: str = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() }
+    std.sys.Fs.write_atomic(real, text)?
+}
+
+priv fn run_file(job: Job, q: Request) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = try { std.sys.Fs.read_text(job.from)? } catch {
+        std.sys.IoError { kind, .. } => {
+            complain("${job.from}: $kind")
+            return false
+        },
+        std.Malformed { .. } => {
+            complain("${job.from}: not UTF-8 text")
+            return false
+        },
+    }
+    finish(text, job.from, job.to, q)
+}
+
+priv fn run_stdin(to: str, q: Request) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+        std.sys.IoError { kind, .. } => {
+            complain("<stdin>: $kind")
+            return false
+        },
+        std.Malformed { .. } => {
+            complain("<stdin>: not UTF-8 text")
+            return false
+        },
+    }
+    finish(text, "", to, q)
+}
+
+/// Pairs each input with its output, listing the folders among them.
+priv fn plan(q: Request) -> Vec<Job> needs { std.sys.Fs } fails { std.sys.IoError, BadUsage } {
+    let jobs: Vec<Job> = []
+    if q.folder is .Some(dir) {
+        let to: str = if q.outputs.is_empty() { dir.clone() } else { q.outputs[0].clone() }
+        list_folder(dir, to, q.recursive, mut jobs)?
+        if jobs.is_empty() { fail BadUsage { why: "no SVG files in $dir" } }
+    }
+    let into: str = if q.outputs.len() == 1 && (is_dir(q.outputs[0]) || q.outputs[0].ends_with("/")) { q.outputs[0].clone() } else { "" }
+    for i in 0..q.inputs.len() {
+        let from: str = q.inputs[i].clone()
+        if from == "-" { fail BadUsage { why: "standard input can't be mixed with files" } }
+        let folder: bool = is_dir(from)
+        let to: str = if q.outputs.len() == 1 && q.outputs[0] == "-" {
+            "-"
+        } else if !into.is_empty() {
+            if folder { into.clone() } else { std.path.join(into, base_name(from)) }
+        } else if i < q.outputs.len() {
+            q.outputs[i].clone()
+        } else {
+            from.clone()
+        }
+        if folder { list_folder(from, to, q.recursive, mut jobs)? } else { jobs.push(Job { from: move from, to: move to }) }
+    }
+    jobs
+}
+
+priv fn run(q: Request) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, BadUsage } {
+    if q.show is .Some(t) {
+        std.sys.Stdio.write_out(t)?
+        return true
+    }
+    let first_out: str = if q.outputs.is_empty() { "-" } else { q.outputs[0].clone() }
+    if q.text is .Some(t) { return finish(t, "", first_out, q) }
+    if q.folder is .None && (q.inputs.is_empty() || (q.inputs.len() == 1 && q.inputs[0] == "-")) {
+        if q.inputs.is_empty() && std.sys.Stdio.is_tty(0) {
+            std.sys.Stdio.write_out(HELP)?
+            return true
+        }
+        return run_stdin(first_out, q)
+    }
+    let good: bool = true
+    for job in plan(q)? {
+        if !run_file(job, q) { good = false }
+    }
+    good
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            if run(read_args(std.os.args())?)? { 0 } else { 1 }
+        } catch {
+            BadUsage { why } => {
+                complain(why)
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                if kind is .BrokenPipe { return 0 }
+                complain("$path: $kind")
+                1
+            },
+        }
+    }
+}

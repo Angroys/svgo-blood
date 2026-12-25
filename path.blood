@@ -1,0 +1,828 @@
+/// Path data in a shorter form. The steps and their tolerances follow SVGO's `convertPathData`.
+///
+/// A result is only used after a check that every point and every arc lies where it did; if one
+/// doesn't, the path is tried again with more digits and in the end left as it was.
+namespace svgo
+
+/// One path command. `a` holds its arguments, relative ones for a lower-case command.
+@derive(Copy)
+priv struct Seg {
+    cmd: u8
+    n: u64
+    a: [f64; 7]
+    /// Where the pen stands before and after, in unrounded absolute coordinates.
+    bx: f64 = 0.0
+    by: f64 = 0.0
+    cx: f64 = 0.0
+    cy: f64 = 0.0
+    /// The curve that a lone arc replaced.
+    has_curve: bool = false
+    curve: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// An arc's radii and rotation before rounding.
+    rx: f64 = 0.0
+    ry: f64 = 0.0
+    rot: f64 = 0.0
+}
+
+/// What is known about how a path is painted.
+@derive(Copy)
+pub struct PathRules {
+    pub digits: u64 = 3
+    /// It may have a stroke, and that stroke may have line caps.
+    pub stroke: bool = false
+    pub cap: bool = false
+    /// Closing the path instead of drawing its last line can't show.
+    pub safe_z: bool = true
+    /// It may have markers, so its points must stay.
+    pub marker: bool = false
+    /// How far an arc's centre may move.
+    pub slack: f64 = 0.01
+}
+
+@derive(Copy)
+priv struct Circle {
+    x: f64
+    y: f64
+    r: f64
+}
+
+priv const NONE7: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+priv const PI: f64 = 3.141592653589793
+
+/// The largest coordinate that is safe to round.
+priv const MAX_COORD: f64 = 1000000000.0
+
+priv fn arg_count(cmd: u8) -> Option<u64> {
+    let c: u8 = cmd | 32
+    if c == 'm' || c == 'l' || c == 't' { return .Some(2) }
+    if c == 'h' || c == 'v' { return .Some(1) }
+    if c == 'c' { return .Some(6) }
+    if c == 's' || c == 'q' { return .Some(4) }
+    if c == 'a' { return .Some(7) }
+    if c == 'z' { return .Some(0) }
+    .None
+}
+
+/// Reads path data into relative commands, or `.None` when any of it is not well formed.
+priv fn read_path(b: [u8]) -> Option<Vec<Seg>> {
+    let out: Vec<Seg> = Vec.with_capacity(b.len() / 8 + 1)
+    let i: u64 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let cmd: u8 = 0
+    let fresh: bool = false
+    loop {
+        let comma: bool = false
+        while i < b.len() && (is_space(b[i]) || b[i] == ',') {
+            if b[i] == ',' {
+                if comma || fresh || out.is_empty() { return .None }
+                comma = true
+            }
+            i += 1
+        }
+        if i >= b.len() {
+            if comma || fresh || out.is_empty() { return .None }
+            return .Some(move out)
+        }
+        let c: u8 = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            if comma || fresh { return .None }
+            let .Some(count) = arg_count(c) else { return .None }
+            if out.is_empty() && c != 'm' && c != 'M' { return .None }
+            i += 1
+            cmd = c
+            if count == 0 {
+                out.push(Seg { cmd: 'z', n: 0, a: NONE7, bx: x, by: y, cx: sx, cy: sy })
+                x = sx
+                y = sy
+            } else {
+                fresh = true
+            }
+            continue
+        }
+        let count: u64 = arg_count(cmd) ?? 0
+        if cmd == 0 || count == 0 { return .None }
+        fresh = false
+        let a: [f64; 7] = NONE7
+        for k in 0..count {
+            if k > 0 {
+                let seen: bool = false
+                while i < b.len() && (is_space(b[i]) || b[i] == ',') {
+                    if b[i] == ',' {
+                        if seen { return .None }
+                        seen = true
+                    }
+                    i += 1
+                }
+            }
+            if count == 7 && (k == 3 || k == 4) {
+                if i >= b.len() || (b[i] != '0' && b[i] != '1') { return .None }
+                a[k] = if b[i] == '1' { 1.0 } else { 0.0 }
+                i += 1
+            } else {
+                let .Some(v) = read_num(b, mut i) else { return .None }
+                if v.abs() > MAX_COORD { return .None }
+                a[k] = v
+            }
+        }
+        let low: u8 = cmd | 32
+        let first: bool = out.is_empty()
+        if cmd != low {
+            if low == 'h' {
+                a[0] -= x
+            } else if low == 'v' {
+                a[0] -= y
+            } else if low == 'a' {
+                a[5] -= x
+                a[6] -= y
+            } else {
+                for k in 0..count { a[k] -= if k % 2 == 0 { x } else { y } }
+            }
+        }
+        let seg: Seg = Seg { cmd: if first { 'M' } else { low }, n: count, a, bx: x, by: y }
+        if low == 'a' {
+            a[0] = a[0].abs()
+            a[1] = a[1].abs()
+            seg = Seg { a, rx: a[0], ry: a[1], rot: a[2], ..seg }
+        }
+        if low == 'h' {
+            x += a[0]
+        } else if low == 'v' {
+            y += a[0]
+        } else {
+            x += a[count - 2]
+            y += a[count - 1]
+        }
+        if low == 'm' {
+            sx = x
+            sy = y
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+        }
+        seg.cx = x
+        seg.cy = y
+        out.push(seg)
+    }
+}
+
+/// Rounds to `d` digits, or to one fewer when that is just as near: 2.3491 gives 2.35.
+priv fn strong_round(x: f64, d: u64) -> f64 {
+    let fixed: f64 = to_fixed(x, d)
+    if fixed == x || d == 0 { return fixed }
+    let coarse: f64 = to_fixed(x, d - 1)
+    if to_fixed((coarse - x).abs(), d + 1) >= 1.0 / pow10(d) { fixed } else { coarse }
+}
+
+priv fn round_args(mut a: [f64; 7], n: u64, d: u64) {
+    for i in 0..n { a[i] = strong_round(a[i], d) }
+}
+
+/// Appends arguments with the fewest separators. `last` is the number written just before, if
+/// they follow others.
+priv fn push_args(mut out: std.bytes.Bytes, a: [f64; 7], n: u64, d: u64, last: Option<f64>) {
+    let prev: Option<f64> = last
+    for i in 0..n {
+        let v: f64 = to_fixed(a[i], d)
+        if prev is .Some(p) {
+            let dot: bool = v > 0.0 && v < 1.0
+            if !(v < 0.0 || (dot && !is_whole(p))) { out.push_byte(' ') }
+        }
+        push_num(mut out, v, d)
+        prev = .Some(v)
+    }
+}
+
+/// How long `a` is as text after rounding.
+priv fn text_len(a: [f64; 7], n: u64, d: u64, mut scratch: std.bytes.Bytes) -> u64 {
+    scratch.clear()
+    let r: [f64; 7] = a
+    round_args(mut r, n, d)
+    push_args(mut scratch, r, n, d, .None)
+    scratch.len()
+}
+
+priv fn cross_point(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, x4: f64, y4: f64) -> Option<(f64, f64)> {
+    let a1: f64 = y1 - y2
+    let b1: f64 = x2 - x1
+    let c1: f64 = x1 * y2 - x2 * y1
+    let a2: f64 = y3 - y4
+    let b2: f64 = x4 - x3
+    let c2: f64 = x3 * y4 - x4 * y3
+    let denom: f64 = a1 * b2 - a2 * b1
+    if denom == 0.0 { return .None }
+    let x: f64 = (b1 * c2 - b2 * c1) / denom
+    let y: f64 = (a1 * c2 - a2 * c1) / (0.0 - denom)
+    if x.is_finite() && y.is_finite() { .Some((x, y)) } else { .None }
+}
+
+/// Whether a curve's points form a convex quadrilateral.
+priv fn is_convex(c: [f64; 7]) -> bool {
+    let .Some(p) = cross_point(0.0, 0.0, c[2], c[3], c[0], c[1], c[4], c[5]) else { return false }
+    let x: f64 = p.0
+    let y: f64 = p.1
+    (c[2] < x) == (x < 0.0) && (c[3] < y) == (y < 0.0) && (c[4] < x) == (x < c[0]) && (c[5] < y) == (y < c[1])
+}
+
+priv fn curve_point(c: [f64; 7], t: f64) -> (f64, f64) {
+    let m: f64 = 1.0 - t
+    let p: f64 = 3.0 * m * m * t
+    let q: f64 = 3.0 * m * t * t
+    let r: f64 = t * t * t
+    (p * c[0] + q * c[2] + r * c[4], p * c[1] + q * c[3] + r * c[5])
+}
+
+priv fn arc_tolerance(r: f64, err: f64) -> f64 { std.f64.min(2.5 * err, 0.5 * r / 100.0) }
+
+priv fn is_near_circle(c: [f64; 7], o: Circle, t: f64, tol: f64) -> bool {
+    let p: (f64, f64) = curve_point(c, t)
+    (std.f64.hypot(p.0 - o.x, p.1 - o.y) - o.r).abs() <= tol
+}
+
+/// The circle that a curve follows, if it follows one.
+priv fn find_circle(c: [f64; 7], err: f64) -> Option<Circle> {
+    let mid: (f64, f64) = curve_point(c, 0.5)
+    let ax: f64 = mid.0 / 2.0
+    let ay: f64 = mid.1 / 2.0
+    let bx: f64 = (mid.0 + c[4]) / 2.0
+    let by: f64 = (mid.1 + c[5]) / 2.0
+    let hit: Option<(f64, f64)> = cross_point(ax, ay, ax + ay, ay - ax, bx, by, bx + (by - mid.1), by - (bx - mid.0))
+    let .Some(p) = hit else { return .None }
+    let o: Circle = Circle { x: p.0, y: p.1, r: std.f64.hypot(p.0, p.1) }
+    let tol: f64 = arc_tolerance(o.r, err)
+    if o.r < 1000000000000000.0 && is_near_circle(c, o, 0.25, tol) && is_near_circle(c, o, 0.75, tol) {
+        .Some(o)
+    } else {
+        .None
+    }
+}
+
+priv fn is_arc(c: [f64; 7], o: Circle, err: f64) -> bool {
+    let tol: f64 = arc_tolerance(o.r, err)
+    is_near_circle(c, o, 0.0, tol) && is_near_circle(c, o, 0.25, tol) && is_near_circle(c, o, 0.5, tol)
+        && is_near_circle(c, o, 0.75, tol) && is_near_circle(c, o, 1.0, tol)
+}
+
+priv fn turns_right(c: [f64; 7]) -> bool { c[5] * c[0] - c[4] * c[1] > 0.0 }
+
+/// The angle that a curve covers on circle `o`.
+priv fn arc_angle(c: [f64; 7], o: Circle) -> f64 {
+    let x1: f64 = 0.0 - o.x
+    let y1: f64 = 0.0 - o.y
+    let x2: f64 = c[4] - o.x
+    let y2: f64 = c[5] - o.y
+    let cos: f64 = (x1 * x2 + y1 * y2) / ((x1 * x1 + y1 * y1) * (x2 * x2 + y2 * y2)).sqrt()
+    std.f64.acos(std.f64.clamp(if cos.is_nan() { 1.0 } else { cos }, -1.0, 1.0))
+}
+
+/// Whether every control point lies on the line between the ends.
+priv fn is_straight(c: [f64; 7], n: u64, err: f64) -> bool {
+    let a: f64 = 0.0 - c[n - 1]
+    let b: f64 = c[n - 2]
+    let d: f64 = 1.0 / (a * a + b * b)
+    if !d.is_finite() { return false }
+    let i: u64 = 0
+    while i + 2 < n {
+        let off: f64 = a * c[i] + b * c[i + 1]
+        if (off * off * d).sqrt() > err { return false }
+        // A point beyond either end makes the line overshoot, which a stroke would show.
+        let along: f64 = (b * c[i] - a * c[i + 1]) * d
+        if along < 0.0 - 0.000001 || along > 1.000001 { return false }
+        i += 2
+    }
+    true
+}
+
+/// How far an arc bulges from its chord, or `.None` for a large, elliptic or impossible one.
+priv fn sagitta(a: [f64; 7], err: f64) -> Option<f64> {
+    if a[3] == 1.0 || (a[0] - a[1]).abs() > err { return .None }
+    let chord: f64 = std.f64.hypot(a[5], a[6])
+    if chord > a[0] * 2.0 { return .None }
+    .Some(a[0] - (a[0] * a[0] - 0.25 * chord * chord).sqrt())
+}
+
+/// Turns the shorthand `s` or `t` into `c` or `q` with the first control point (`x`, `y`).
+priv fn make_long(mut s: Seg, x: f64, y: f64) {
+    if s.cmd != 's' && s.cmd != 't' { return }
+    let a: [f64; 7] = [x, y, s.a[0], s.a[1], s.a[2], s.a[3], 0.0]
+    s.cmd = if s.cmd == 's' { 'c' } else { 'q' }
+    s.a = a
+    s.n += 2
+}
+
+/// Gives the shorthand after a curve with arguments `a` its own control point.
+priv fn free_next(mut path: Vec<Seg>, i: u64, cmd: u8, a: [f64; 7], n: u64) {
+    if i >= path.len() || path[i].cmd != cmd { return }
+    make_long(mut path[i], a[n - 2] - a[n - 4], a[n - 1] - a[n - 3])
+}
+
+/// The control points of `s` as a full curve, given the command before it.
+priv fn full_curve(s: Seg, before: Option<Seg>) -> [f64; 7] {
+    if s.cmd != 's' { return s.a }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if before is .Some(p) && (p.cmd == 'c' || p.cmd == 's') {
+        x = p.a[p.n - 2] - p.a[p.n - 4]
+        y = p.a[p.n - 1] - p.a[p.n - 3]
+    }
+    [x, y, s.a[0], s.a[1], s.a[2], s.a[3], 0.0]
+}
+
+/// The arc that replaces one curve or several.
+priv struct ArcFit {
+    first: Seg
+    second: Option<Seg>
+    /// Whether the command before the curve is part of the arc.
+    joins_prev: bool
+    /// How many commands after the curve are part of it.
+    taken: u64
+}
+
+/// Looks for an arc through the curve `it` and its neighbours that is shorter than they are.
+priv fn fit_arc(path: Vec<Seg>, i: u64, it: Seg, curve: [f64; 7], prev: Option<Seg>, r: PathRules, err: f64, mut scratch: std.bytes.Bytes) -> Option<ArcFit> {
+    if !is_convex(curve) { return .None }
+    let .Some(o) = find_circle(curve, err) else { return .None }
+    let d: u64 = r.digits
+    let radius: f64 = strong_round(o.r, d)
+    let right: bool = turns_right(curve)
+    let sweep: f64 = if right { 1.0 } else { 0.0 }
+    let angle: f64 = arc_angle(curve, o)
+    let arc: Seg = Seg {
+        cmd: 'a', n: 7, a: [radius, radius, 0.0, 0.0, sweep, curve[4], curve[5]],
+        bx: it.bx, by: it.by, cx: it.cx, cy: it.cy, rx: o.r, ry: o.r,
+    }
+    let second: Option<Seg> = .None
+    let old_len: u64 = 1 + text_len(it.a, it.n, d, mut scratch)
+    let joins: bool = false
+    if prev is .Some(p) && (p.cmd == 'c' || (p.cmd == 'a' && p.has_curve)) {
+        let pc: [f64; 7] = if p.cmd == 'c' { p.a } else { p.curve }
+        let po: Circle = Circle { x: o.x + pc[4], y: o.y + pc[5], r: o.r }
+        if is_convex(pc) && turns_right(pc) == right && is_arc(pc, po, err) {
+            joins = true
+            old_len += 1 + text_len(p.a, p.n, d, mut scratch)
+            arc.bx = p.bx
+            arc.by = p.by
+            arc.a[5] = arc.cx - arc.bx
+            arc.a[6] = arc.cy - arc.by
+            angle += arc_angle(pc, po)
+            if angle > PI { arc.a[3] = 1.0 }
+        }
+    }
+    let ox: f64 = o.x - curve[4]
+    let oy: f64 = o.y - curve[5]
+    let taken: u64 = 0
+    let suffix: u64 = 0
+    let j: u64 = i + 1
+    let before: Seg = it
+    while j < path.len() && (path[j].cmd == 'c' || path[j].cmd == 's') {
+        let next: Seg = path[j]
+        let nc: [f64; 7] = full_curve(next, .Some(before))
+        let here: Circle = Circle { x: ox, y: oy, r: o.r }
+        if next.cmd == 's' { suffix = 1 + text_len(nc, 2, d, mut scratch) }
+        if !is_convex(nc) || turns_right(nc) != right || !is_arc(nc, here, err) { break }
+        angle += arc_angle(nc, here)
+        if angle - 2.0 * PI > 0.001 { break }
+        if angle > PI { arc.a[3] = 1.0 }
+        taken += 1
+        old_len += 1 + text_len(next.a, next.n, d, mut scratch)
+        if 2.0 * PI - angle > 0.001 {
+            arc.cx = next.cx
+            arc.cy = next.cy
+            arc.a[5] = arc.cx - arc.bx
+            arc.a[6] = arc.cy - arc.by
+        } else {
+            // A full circle needs two arcs.
+            arc.a[5] = 2.0 * (ox - nc[4])
+            arc.a[6] = 2.0 * (oy - nc[5])
+            arc.cx = arc.bx + arc.a[5]
+            arc.cy = arc.by + arc.a[6]
+            second = .Some(Seg {
+                cmd: 'a', n: 7, a: [radius, radius, 0.0, 0.0, sweep, next.cx - arc.cx, next.cy - arc.cy],
+                bx: arc.cx, by: arc.cy, cx: next.cx, cy: next.cy, rx: o.r, ry: o.r,
+            })
+            break
+        }
+        ox -= nc[4]
+        oy -= nc[5]
+        before = next
+        j += 1
+    }
+    let new_len: u64 = suffix + 1 + text_len(arc.a, 7, d, mut scratch)
+    if second is .Some(s) { new_len += 1 + text_len(s.a, 7, d, mut scratch) }
+    if new_len >= old_len { return .None }
+    .Some(ArcFit { first: arc, second, joins_prev: joins, taken })
+}
+
+/// Shortens relative commands one after the other. `.None` when rounding would lose an arc.
+priv fn shorten_segs(move path: Vec<Seg>, r: PathRules, mut scratch: std.bytes.Bytes) -> Option<Vec<Seg>> {
+    let d: u64 = r.digits
+    let err: f64 = 1.0 / pow10(d)
+    let out: Vec<Seg> = Vec.with_capacity(path.len())
+    // The pen after rounding, and the start of the subpath after rounding.
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    // The control point of the quadratic curve before.
+    let ctrl: Option<(f64, f64)> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let it: Seg = path[i]
+        let at: u64 = i
+        i += 1
+        let last: u64 = out.len()
+        let prev: Option<Seg> = if last > 0 { .Some(out[last - 1]) } else { .None }
+        let prev_cmd: u8 = if last > 0 { out[last - 1].cmd | 32 } else { 0 }
+        if it.cmd == 'z' {
+            rx = start_x
+            ry = start_y
+            if prev_cmd == 'z' { continue }
+            // Without its `z`, what follows would join this subpath.
+            let ends: bool = i >= path.len() || path[i].cmd == 'm' || path[i].cmd == 'M' || path[i].cmd == 'z'
+            if ends && can_drop(r, prev_cmd == 'm', r.safe_z) && (it.bx - it.cx).abs() < err / 10.0 && (it.by - it.cy).abs() < err / 10.0 { continue }
+            ctrl = .None
+            out.push(it)
+            continue
+        }
+        let cmd: u8 = it.cmd
+        let a: [f64; 7] = it.a
+        let n: u64 = it.n
+        let curve: [f64; 7] = full_curve(it, prev)
+
+        if !r.marker && (cmd == 'c' || cmd == 's') {
+            let fit: Option<ArcFit> = fit_arc(path, at, it, curve, prev, r, err, mut scratch)
+            if fit is .Some(f) {
+                let done: u64 = at + f.taken
+                if done + 1 < path.len() && path[done + 1].cmd == 's' {
+                    let tail: [f64; 7] = full_curve(path[done], if f.taken == 0 { prev } else { .Some(path[done - 1]) })
+                    make_long(mut path[done + 1], tail[4] - tail[2], tail[5] - tail[3])
+                }
+                i = done + 1
+                let arc: Seg = f.first
+                let rest: Option<Seg> = f.second
+                if f.joins_prev {
+                    let p: Seg = out[last - 1]
+                    round_args(mut arc.a, 7, d)
+                    rx += arc.a[5] - p.a[p.n - 2]
+                    ry += arc.a[6] - p.a[p.n - 1]
+                    out[last - 1] = arc
+                    let .Some(s) = rest else { continue }
+                    arc = s
+                    rest = .None
+                }
+                if rest is .Some(s) {
+                    i = done
+                    path[done] = s
+                }
+                it = arc
+                if f.taken == 0 && !f.joins_prev {
+                    it.has_curve = true
+                    it.curve = curve
+                }
+                cmd = 'a'
+                a = arc.a
+                n = 7
+                prev = if last > 0 { .Some(out[last - 1]) } else { .None }
+                prev_cmd = if last > 0 { out[last - 1].cmd | 32 } else { 0 }
+            }
+        }
+
+        // Round, and take the error made so far into account.
+        if cmd == 'h' {
+            a[0] += it.bx - rx
+        } else if cmd == 'v' {
+            a[0] += it.by - ry
+        } else if cmd == 'a' {
+            a[5] += it.bx - rx
+            a[6] += it.by - ry
+        } else if cmd != 'M' {
+            for k in 0..n { a[k] += if k % 2 == 0 { it.bx - rx } else { it.by - ry } }
+        }
+        round_args(mut a, n, d)
+        if cmd == 'h' {
+            rx += a[0]
+        } else if cmd == 'v' {
+            ry += a[0]
+        } else {
+            rx += a[n - 2]
+            ry += a[n - 1]
+        }
+        rx = strong_round(rx, d)
+        ry = strong_round(ry, d)
+        if cmd == 'm' || cmd == 'M' {
+            start_x = rx
+            start_y = ry
+        }
+
+        if cmd == 'a' {
+            let bulge: Option<f64> = sagitta(a, err)
+            if bulge is .Some(s) && d > 0 {
+                // A large radius needs fewer digits.
+                let p: u64 = d + 1
+                while p > 0 {
+                    p -= 1
+                    let radius: f64 = to_fixed(a[0], p)
+                    let t: [f64; 7] = a
+                    t[0] = radius
+                    t[1] = radius
+                    if sagitta(t, err) is .Some(s2) && (s - s2).abs() < err {
+                        a = t
+                    } else {
+                        break
+                    }
+                }
+            }
+            let flat: bool = if bulge is .Some(s) { s < err } else { false }
+            if a[0] == 0.0 || a[1] == 0.0 || flat {
+                cmd = 'l'
+                a = [a[5], a[6], 0.0, 0.0, 0.0, 0.0, 0.0]
+                n = 2
+            }
+        } else if (cmd == 'c' && is_straight(a, 6, err)) || (cmd == 's' && is_straight(curve, 6, err)) {
+            free_next(mut path, i, 's', a, n)
+            a = [a[n - 2], a[n - 1], 0.0, 0.0, 0.0, 0.0, 0.0]
+            n = 2
+            cmd = 'l'
+        } else if cmd == 'q' && is_straight(a, 4, err) {
+            free_next(mut path, i, 't', a, n)
+            a = [a[2], a[3], 0.0, 0.0, 0.0, 0.0, 0.0]
+            n = 2
+            cmd = 'l'
+        } else if cmd == 't' && prev_cmd != 'q' && prev_cmd != 't' {
+            if i < path.len() && path[i].cmd == 't' { make_long(mut path[i], it.cx - it.bx, it.cy - it.by) }
+            cmd = 'l'
+        }
+
+        if cmd == 'c' {
+            // A cubic curve that is really a quadratic one.
+            let x1: f64 = 0.75 * (it.bx + a[0]) - 0.25 * it.bx
+            let x2: f64 = 0.75 * (it.bx + a[2]) - 0.25 * (it.bx + a[4])
+            let y1: f64 = 0.75 * (it.by + a[1]) - 0.25 * it.by
+            let y2: f64 = 0.75 * (it.by + a[3]) - 0.25 * (it.by + a[5])
+            if (x1 - x2).abs() < err * 2.0 && (y1 - y2).abs() < err * 2.0 {
+                let q: [f64; 7] = [x1 + x2 - it.bx, y1 + y2 - it.by, a[4], a[5], 0.0, 0.0, 0.0]
+                round_args(mut q, 4, d)
+                if text_len(q, 4, d, mut scratch) < text_len(a, 6, d, mut scratch) {
+                    free_next(mut path, i, 's', a, n)
+                    if i < path.len() && path[i].cmd == 't' { make_long(mut path[i], 0.0, 0.0) }
+                    cmd = 'q'
+                    a = q
+                    n = 4
+                }
+            }
+        }
+
+        if cmd == 'l' && a[1] == 0.0 {
+            cmd = 'h'
+            n = 1
+        } else if cmd == 'l' && a[0] == 0.0 {
+            cmd = 'v'
+            a[0] = a[1]
+            n = 1
+        }
+
+        // h 20 h 30 -> h 50
+        if !r.marker && last > 0 && cmd == prev_cmd && (cmd == 'm' || ((cmd == 'h' || cmd == 'v') && (out[last - 1].a[0] >= 0.0) == (a[0] >= 0.0))) {
+            let p: Seg = out[last - 1]
+            p.a[0] += a[0]
+            if cmd == 'm' { p.a[1] += a[1] }
+            p.cx = it.cx
+            p.cy = it.cy
+            out[last - 1] = p
+            continue
+        }
+
+        if prev is .Some(p) {
+            if cmd == 'c' {
+                let mx: f64 = 0.0
+                let my: f64 = 0.0
+                if p.cmd == 'c' || p.cmd == 's' {
+                    mx = p.a[p.n - 2] - p.a[p.n - 4]
+                    my = p.a[p.n - 1] - p.a[p.n - 3]
+                }
+                if (a[0] - mx).abs() < err && (a[1] - my).abs() < err {
+                    cmd = 's'
+                    a = [a[2], a[3], a[4], a[5], 0.0, 0.0, 0.0]
+                    n = 4
+                }
+            } else if cmd == 'q' {
+                let hit: bool = false
+                if p.cmd == 'q' {
+                    hit = (a[0] - (p.a[2] - p.a[0])).abs() < err && (a[1] - (p.a[3] - p.a[1])).abs() < err
+                } else if p.cmd == 't' && ctrl is .Some(c) {
+                    hit = (2.0 * it.bx - c.0 - a[0] - it.bx).abs() < err && (2.0 * it.by - c.1 - a[1] - it.by).abs() < err
+                }
+                if hit {
+                    cmd = 't'
+                    a = [a[2], a[3], 0.0, 0.0, 0.0, 0.0, 0.0]
+                    n = 2
+                }
+            }
+        }
+
+        // Drop what draws nothing.
+        if can_drop(r, prev_cmd == 'm' || prev_cmd == 'z', true) && cmd != 'm' && cmd != 'M' {
+            let still: bool = true
+            if cmd == 'a' {
+                still = a[5] == 0.0 && a[6] == 0.0
+            } else {
+                for k in 0..n {
+                    if a[k] != 0.0 { still = false }
+                }
+                // A smooth curve back to its start still swings out by the control point it takes from before.
+                if cmd == 's' && (curve[0] != 0.0 || curve[1] != 0.0) { still = false }
+                if cmd == 't' && ctrl is .Some(c) {
+                    if (c.0 - it.bx).abs() > err / 10.0 || (c.1 - it.by).abs() > err / 10.0 { still = false }
+                }
+            }
+            if still {
+                // Nearly a whole ellipse, whose ends rounding brought together.
+                if cmd == 'a' && a[3] == 1.0 && (it.bx != it.cx || it.by != it.cy) { return .None }
+                if i < path.len() { make_long(mut path[i], 0.0, 0.0) }
+                continue
+            }
+        }
+
+        let closes: bool = i < path.len() && path[i].cmd == 'z'
+        if !r.marker && (r.safe_z || closes) && (cmd == 'l' || cmd == 'h' || cmd == 'v') && (start_x - it.cx).abs() < err && (start_y - it.cy).abs() < err {
+            cmd = 'z'
+            n = 0
+        }
+
+        if cmd == 'q' {
+            ctrl = .Some((a[0] + it.bx, a[1] + it.by))
+        } else if cmd == 't' {
+            ctrl = if ctrl is .Some(c) { .Some((2.0 * it.bx - c.0, 2.0 * it.by - c.1)) } else { .Some((it.cx, it.cy)) }
+        } else {
+            ctrl = .None
+        }
+        it.cmd = cmd
+        it.a = a
+        it.n = n
+        out.push(it)
+    }
+    .Some(move out)
+}
+
+/// Whether a command that draws nothing can go: a line cap shows even on one of no length.
+priv fn can_drop(r: PathRules, first: bool, otherwise: bool) -> bool {
+    if r.marker { return false }
+    if !r.stroke { return true }
+    if first { !r.cap } else { otherwise }
+}
+
+/// Switches each command to absolute coordinates where that is shorter.
+priv fn mix_absolute(mut segs: Vec<Seg>, d: u64, mut scratch: std.bytes.Bytes) {
+    for i in 1..segs.len() {
+        let s: Seg = segs[i]
+        if s.cmd == 'z' { continue }
+        let abs: [f64; 7] = s.a
+        if s.cmd == 'h' {
+            abs[0] += s.bx
+        } else if s.cmd == 'v' {
+            abs[0] += s.by
+        } else if s.cmd == 'a' {
+            abs[5] += s.bx
+            abs[6] += s.by
+        } else {
+            for k in 0..s.n { abs[k] += if k % 2 == 0 { s.bx } else { s.by } }
+        }
+        round_args(mut abs, s.n, d)
+        round_args(mut s.a, s.n, d)
+        let abs_len: u64 = text_len(abs, s.n, d, mut scratch)
+        let rel_len: u64 = text_len(s.a, s.n, d, mut scratch)
+        // Renderers that add up relative steps in fixed point, as Cairo does, drift on very long paths.
+        let anchor: bool = i % 128 == 0
+        if abs_len >= rel_len && !anchor { continue }
+        let p: Seg = segs[i - 1]
+        // The command letter can be left out after the same command.
+        let joins: bool = s.cmd == p.cmd && abs_len + 1 == rel_len && p.n > 0
+            && (s.a[0] < 0.0 || (s.a[0].floor() == 0.0 && !is_whole(s.a[0]) && !is_whole(p.a[p.n - 1])))
+        if joins && !anchor { continue }
+        s.cmd = s.cmd - 32
+        s.a = abs
+        segs[i] = s
+    }
+}
+
+@derive(Copy)
+priv struct Ellipse {
+    x: f64
+    y: f64
+    /// How much too small radii are scaled up.
+    grow: f64
+}
+
+/// The centre of an arc from the origin, by the SVG implementation notes.
+priv fn arc_center(rx: f64, ry: f64, rot: f64, large: bool, sweep: bool, x: f64, y: f64) -> Ellipse {
+    let t: f64 = rot * PI / 180.0
+    let cos: f64 = t.cos()
+    let sin: f64 = t.sin()
+    let hx: f64 = 0.0 - x / 2.0
+    let hy: f64 = 0.0 - y / 2.0
+    let px: f64 = (cos * hx + sin * hy) / rx
+    let py: f64 = (cos * hy - sin * hx) / ry
+    let l: f64 = px * px + py * py
+    let grow: f64 = if l > 1.0 { l.sqrt() } else { 1.0 }
+    let k: f64 = if l > 1.0 || l == 0.0 { 0.0 } else { ((1.0 - l) / l).sqrt() }
+    if large == sweep { k = 0.0 - k }
+    let qx: f64 = k * py * rx
+    let qy: f64 = 0.0 - k * px * ry
+    Ellipse { x: cos * qx - sin * qy + x / 2.0, y: sin * qx + cos * qy + y / 2.0, grow }
+}
+
+/// Whether every command still ends where it did and every arc is still in its place.
+priv fn stays_put(segs: Vec<Seg>, r: PathRules) -> bool {
+    let near: f64 = 3.0 / pow10(r.digits)
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for s in segs {
+        let low: u8 = s.cmd | 32
+        let rel: bool = s.cmd == low
+        let nx: f64 = x
+        let ny: f64 = y
+        if low == 'z' {
+            nx = sx
+            ny = sy
+        } else if low == 'h' {
+            nx = if rel { x + s.a[0] } else { s.a[0] }
+        } else if low == 'v' {
+            ny = if rel { y + s.a[0] } else { s.a[0] }
+        } else {
+            nx = if rel { x + s.a[s.n - 2] } else { s.a[s.n - 2] }
+            ny = if rel { y + s.a[s.n - 1] } else { s.a[s.n - 1] }
+        }
+        if (nx - s.cx).abs() > near || (ny - s.cy).abs() > near { return false }
+        if low == 'a' && s.rx > 0.0 && s.ry > 0.0 {
+            let large: bool = s.a[3] == 1.0
+            let sweep: bool = s.a[4] == 1.0
+            let was: Ellipse = arc_center(s.rx, s.ry, s.rot, large, sweep, s.cx - s.bx, s.cy - s.by)
+            let is_now: Ellipse = arc_center(s.a[0], s.a[1], s.a[2], large, sweep, nx - x, ny - y)
+            let dx: f64 = was.x + s.bx - is_now.x - x
+            let dy: f64 = was.y + s.by - is_now.y - y
+            let dr: f64 = was.grow * s.rx - is_now.grow * s.a[0]
+            let far: bool = std.f64.hypot(dx, dy) > r.slack || dr.abs() > r.slack
+            // A wide, flat arc may swap a longer radius for a farther centre.
+            if far && !same_bulge(s, was, is_now, nx - x, ny - y, r.slack) { return false }
+        }
+        x = nx
+        y = ny
+        if low == 'm' {
+            sx = x
+            sy = y
+        }
+    }
+    true
+}
+
+/// Whether two arcs of a circle with nearly the same ends bulge equally far.
+priv fn same_bulge(s: Seg, was: Ellipse, is_now: Ellipse, x: f64, y: f64, slack: f64) -> bool {
+    if s.a[3] == 1.0 || s.rx != s.ry || s.a[0] != s.a[1] { return false }
+    let old_r: f64 = s.rx * was.grow
+    let new_r: f64 = s.a[0] * is_now.grow
+    let old_c: f64 = std.f64.hypot(s.cx - s.bx, s.cy - s.by) / 2.0
+    let new_c: f64 = std.f64.hypot(x, y) / 2.0
+    let old_b: f64 = old_r - std.f64.max(old_r * old_r - old_c * old_c, 0.0).sqrt()
+    let new_b: f64 = new_r - std.f64.max(new_r * new_r - new_c * new_c, 0.0).sqrt()
+    (old_b - new_b).abs() <= slack
+}
+
+priv fn write_path(segs: Vec<Seg>, d: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(segs.len() * 8)
+    // The command that numbers without a letter would continue, and the last number.
+    let run: u8 = 0
+    let last: Option<f64> = .None
+    for i in 0..segs.len() {
+        let s: Seg = segs[i]
+        let cmd: u8 = s.cmd
+        if i == 0 && segs.len() > 1 && segs[1].cmd == 'l' { cmd = 'm' }
+        if s.n == 0 || cmd != run {
+            out.push_byte(cmd)
+            last = .None
+        }
+        push_args(mut out, s.a, s.n, d, last)
+        if s.n > 0 { last = .Some(to_fixed(s.a[s.n - 1], d)) }
+        run = if cmd == 'M' { 'L' } else if cmd == 'm' { 'l' } else { cmd }
+    }
+    out.to_str() ?? ""
+}
+
+/// Path data that looks the same as `data` and is shorter, or `.None`.
+pub fn shorten_path(data: str, rules: PathRules) -> Option<str> {
+    let .Some(segs) = read_path(data) else { return .None }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    for extra in 0..4 {
+        let r: PathRules = PathRules { digits: rules.digits + extra, ..rules }
+        if shorten_segs(segs.clone(), r, mut scratch) is .Some(done) {
+            let mixed: Vec<Seg> = done.clone()
+            mix_absolute(mut mixed, r.digits, mut scratch)
+            if stays_put(mixed, r) {
+                let text: str = write_path(mixed, r.digits)
+                return if text.len() < data.len() { .Some(move text) } else { .None }
+            }
+        }
+    }
+    .None
+}
