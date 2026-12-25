@@ -1,0 +1,50 @@
+/// One document from text to shorter text.
+namespace svgo
+
+pub struct Settings {
+    /// Fraction digits, or `.None` to choose them by how large the image is shown.
+    pub digits: Option<u64> = .None
+    pub multipass: bool = false
+    pub write: WriteOptions = WriteOptions {}
+}
+
+priv const MAX_PASSES: u64 = 10
+
+priv fn one_pass(src: str, s: Settings) -> str fails { BadXml } {
+    let d: Doc = parse(src)?
+    let f: Facts = gather_facts(d)
+    let u: Uses = gather_uses(d)
+    let scale: f64 = doc_scale(d)
+    let digits: u64 = s.digits ?? safe_digits(scale)
+    remove_extras(mut d, f)
+    remove_editor_data(mut d, f)
+    trim_attrs(mut d, f)
+    shorten_numbers(mut d, f, digits)
+    shorten_colors(mut d, f)
+    remove_defaults(mut d, f, u)
+    remove_group_attrs(mut d, f)
+    remove_enable_background(mut d, f)
+    remove_empty_text(mut d, f)
+    round_ellipses(mut d, f)
+    shorten_paths(mut d, f, u, digits, scale)
+    remove_empty_attrs(mut d, f)
+    remove_empty_containers(mut d, f)
+    remove_unused_ns(mut d)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    write(d, s.write, mut out)
+    out.to_str() ?? ""
+}
+
+/// The shorter form of `src`; `src` itself when nothing can be saved.
+pub fn optimize(src: str, s: Settings) -> str fails { BadXml } {
+    let best: str = one_pass(src, s)?
+    if s.multipass {
+        for _i in 1..MAX_PASSES {
+            let next: str = one_pass(best, s)?
+            if next.len() >= best.len() { break }
+            best = move next
+        }
+    }
+    if best.len() >= src.len() && !s.write.pretty && !s.write.final_newline { return src.clone() }
+    best
+}

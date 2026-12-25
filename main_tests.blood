@@ -1,0 +1,60 @@
+namespace svgo
+
+priv const PLAIN: str = "<svg><path d=\"M 1.0 1.0 L 9.0 1.0\"/></svg>"
+priv const SHORT: str = "<svg><path d=\"M1 1h8\"/></svg>"
+
+/// Runs a command line. Answers whether it worked; usage errors count as failure.
+priv fn call(args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try { run(read_args(args)?)? } catch {
+        BadUsage { why } => {
+            complain(why)
+            false
+        },
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "options are read together and with an equals sign" {
+    let q: Request = read_args(["-rq", "-p2", "--indent=3", "-f", "x", "a.svg", "-o", "b.svg", "c.svg"])?
+    assert q.recursive && q.quiet
+    assert q.settings.digits is .Some(2)
+    assert q.settings.write.indent == 3
+    assert q.inputs == ["a.svg"]
+    assert q.outputs == ["b.svg", "c.svg"]
+}
+
+test "files are written in place, elsewhere, or by folder" {
+    provide { std.sys.Host } {
+        let box: str = std.r#test.TempDir.with_prefix("svgo")?.keep()
+        std.sys.Fs.make_dir_all("$box/in/sub")?
+        for f in ["in/a.svg", "in/sub/b.svg", "in/note.txt"] { std.sys.Fs.write_atomic("$box/$f", PLAIN)? }
+        assert call(["-q", "-f", "$box/in", "-o", "$box/one"])
+        assert std.sys.Fs.read_text("$box/one/a.svg")? == SHORT
+        assert !std.sys.Fs.exists("$box/one/sub/b.svg")?
+        assert !std.sys.Fs.exists("$box/one/note.txt")?
+        assert call(["-q", "-r", "-f", "$box/in", "-o", "$box/two"])
+        assert std.sys.Fs.read_text("$box/two/sub/b.svg")? == SHORT
+        assert std.sys.Fs.read_text("$box/in/a.svg")? == PLAIN
+        assert call(["-q", "$box/in/a.svg"])
+        assert std.sys.Fs.read_text("$box/in/a.svg")? == SHORT
+        assert std.sys.Fs.read_text("$box/in/note.txt")? == PLAIN
+    }
+}
+
+test "a broken file is left alone and the others are done" {
+    provide { std.sys.Host } {
+        let box: str = std.r#test.TempDir.with_prefix("svgo")?.keep()
+        std.sys.Fs.write_atomic("$box/a.svg", "<svg><g></svg>")?
+        std.sys.Fs.write_atomic("$box/b.svg", PLAIN)?
+        assert !call(["-q", "-f", "$box"])
+        assert std.sys.Fs.read_text("$box/a.svg")? == "<svg><g></svg>"
+        assert std.sys.Fs.read_text("$box/b.svg")? == SHORT
+        assert !call(["$box/missing.svg"])
+        assert !call(["--no-such-option"])
+    }
+}
+
+test "positions and savings are readable" {
+    assert line_col("ab\ncd", 4) == "2:2"
+    assert saving(2048, 1024) == "2 KiB - 50% = 1 KiB"
+}

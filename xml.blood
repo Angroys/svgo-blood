@@ -1,0 +1,552 @@
+/// The document tree: reading XML into it and writing it back.
+///
+/// Nodes lie in document order. A node's descendants are the ones between it and its `end`, so
+/// removing a subtree only marks its root as gone.
+namespace svgo
+
+@derive(Copy, Eq)
+pub enum Kind { Root, Element, Text, Cdata, Comment, Pi, Doctype }
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub struct Node {
+    pub kind: Kind
+    /// An element's name or a processing instruction's target.
+    pub name: str = ""
+    /// Text, or what stands between the marks of any other kind.
+    pub text: str = ""
+    pub attrs: Vec<Attr> = []
+    pub parent: u64 = 0
+    /// The index after the node's last descendant.
+    pub end: u64 = 0
+    pub gone: bool = false
+}
+
+pub struct Doc { pub nodes: Vec<Node> }
+
+/// Where and why a document can't be read. `at` is a byte offset.
+pub struct BadXml {
+    pub at: u64
+    pub why: str
+}
+
+priv const MAX_ENTITY_TEXT: u64 = 10_000_000
+
+/// Elements whose white space a reader can see. Links are among them, as they may stand in text.
+pub fn is_text_elem(name: str) -> bool {
+    match name {
+        "a" | "text" | "tspan" | "textPath" | "tref" | "altGlyph" | "title" | "foreignObject" | "pre" => true,
+        _ => false,
+    }
+}
+
+/// The value of attribute `name`, or `.None`.
+pub fn Node.attr(n: Node, name: str) -> Option<view str> {
+    for i in 0..n.attrs.len() {
+        if n.attrs[i].name == name { return .Some(n.attrs[i].value) }
+    }
+    .None
+}
+
+pub fn Node.has(n: Node, name: str) -> bool {
+    for a in n.attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+pub fn Node.drop_attr(mut n: Node, name: str) {
+    n.attrs.retain { a => a.name != name }
+}
+
+/// Whether nothing is left inside node `i`.
+pub fn Doc.is_empty_node(d: Doc, i: u64) -> bool {
+    let c: u64 = i + 1
+    while c < d.nodes[i].end {
+        if !d.nodes[c].gone { return false }
+        c = d.nodes[c].end
+    }
+    true
+}
+
+/// The next node to visit after `i` in document order, stepping over a removed subtree.
+pub fn Doc.after(d: Doc, i: u64) -> u64 {
+    if d.nodes[i].gone { d.nodes[i].end } else { i + 1 }
+}
+
+priv struct Entity {
+    name: str
+    value: str
+}
+
+priv struct Reader {
+    src: str
+    at: u64 = 0
+    entities: Vec<Entity> = []
+    expanded: u64 = 0
+}
+
+priv fn bad(at: u64, why: str) -> BadXml { BadXml { at, why: why.clone() } }
+
+priv fn is_name_end(c: u8) -> bool {
+    is_space(c) || c == '=' || c == '/' || c == '>' || c == '<' || c == '"' || c == '\'' || c == '&'
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u64) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The scalar that `#38` or `#x26` names, or `.None`.
+priv fn char_ref(b: [u8]) -> Option<u64> {
+    let hex: bool = b.len() > 1 && b[1] == 'x'
+    let i: u64 = if hex { 2 } else { 1 }
+    if i >= b.len() { return .None }
+    let v: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        let digit: u64 = if is_digit(c) {
+            (c - '0').to_u64()
+        } else if hex && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if hex && c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        v = v * (if hex { 16 } else { 10 }) + digit
+        if v > 0x10ffff { return .None }
+        i += 1
+    }
+    let control: bool = v < 32 && v != 9 && v != 10 && v != 13
+    if control || (v >= 0xd800 && v < 0xe000) || v == 0xfffe || v == 0xffff { return .None }
+    .Some(v)
+}
+
+/// Appends `raw` with its entities replaced. In an attribute, white space typed as such becomes a
+/// space, as XML asks; white space written as `&#10;` stays.
+priv fn Reader.decode(mut r: Reader, raw: str, base: u64, attr: bool, depth: u64, mut out: std.bytes.Bytes) fails { BadXml } {
+    let b: [u8] = raw
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\r' {
+            out.push_bytes(b[from..i])
+            out.push_byte(if attr { ' ' } else { '\n' })
+            i += 1
+            if i < b.len() && b[i] == '\n' { i += 1 }
+            from = i
+        } else if attr && (c == '\n' || c == '\t') {
+            out.push_bytes(b[from..i])
+            out.push_byte(' ')
+            i += 1
+            from = i
+        } else if c == '<' && depth > 0 {
+            fail bad(base, "an entity that holds markup is not supported")
+        } else if c == '&' {
+            out.push_bytes(b[from..i])
+            let end: u64 = std.bytes.find_byte(b, i, b.len(), ';')
+            if end >= b.len() { fail bad(base + i, "an `&` that starts no entity") }
+            let name: view str = raw[i + 1..end]
+            if name.starts_with("#") {
+                if char_ref(name) is .Some(v) { push_scalar(mut out, v) } else { fail bad(base + i, "a character reference that names no character") }
+            } else {
+                match name {
+                    "amp" => out.push_byte('&'),
+                    "lt" => out.push_byte('<'),
+                    "gt" => out.push_byte('>'),
+                    "quot" => out.push_byte('"'),
+                    "apos" => out.push_byte('\''),
+                    _ => {
+                        let found: Option<str> = .None
+                        for e in r.entities {
+                            if e.name == name {
+                                found = .Some(e.value.clone())
+                                break
+                            }
+                        }
+                        let .Some(value) = found else { fail bad(base + i, "an entity the document doesn't define") }
+                        r.expanded += value.len()
+                        if depth > 8 || r.expanded > MAX_ENTITY_TEXT { fail bad(base + i, "entities that expand too far") }
+                        r.decode(value, base + i, attr, depth + 1, mut out)?
+                    },
+                }
+            }
+            i = end + 1
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push_bytes(b[from..])
+}
+
+priv fn Reader.decoded(mut r: Reader, from: u64, to: u64, attr: bool) -> str fails { BadXml } {
+    let b: [u8] = r.src
+    let plain: bool = true
+    for i in from..to {
+        let c: u8 = b[i]
+        if c == '&' || c == '\r' || (attr && (c == '\n' || c == '\t')) {
+            plain = false
+            break
+        }
+    }
+    let raw: str = cut(r.src, from, to)
+    if plain { return raw }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    r.decode(raw, from, attr, 0, mut out)?
+    out.to_str() ?? ""
+}
+
+/// The offset of `mark` at or after `from`.
+priv fn Reader.seek(r: Reader, mark: str, from: u64, why: str) -> u64 fails { BadXml } {
+    try { r.src.find_from(mark, from)? } catch { NotFound => fail bad(r.at, why) }
+}
+
+/// Reads `<!ENTITY name "value">` declarations out of a doctype's internal subset.
+priv fn Reader.read_entities(mut r: Reader, from: u64, to: u64) {
+    let b: [u8] = r.src
+    let i: u64 = from
+    while i < to {
+        let hit: u64 = r.src.find_from("<!ENTITY", i) ?? to
+        if hit >= to { return }
+        i = hit + 8
+        while i < to && is_space(b[i]) { i += 1 }
+        let name_at: u64 = i
+        while i < to && !is_space(b[i]) { i += 1 }
+        let name_end: u64 = i
+        while i < to && is_space(b[i]) { i += 1 }
+        if i < to && (b[i] == '"' || b[i] == '\'') {
+            let end: u64 = std.bytes.find_byte(b, i + 1, to, b[i])
+            if end < to {
+                r.entities.push(Entity { name: cut(r.src, name_at, name_end), value: cut(r.src, i + 1, end) })
+                i = end + 1
+            }
+        }
+    }
+}
+
+/// The offset of the `>` that ends the doctype starting at `from`.
+priv fn doctype_end(b: [u8], from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = from
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if std.bytes.starts_with(b[i..], "<!--") {
+            while i < b.len() && !std.bytes.starts_with(b[i..], "-->") { i += 1 }
+            i += 2
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if c == '>' && depth == 0 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads one start tag at `r.at`, which stands after the `<`. Answers the element and whether
+/// it ended with `/>`.
+priv fn Reader.read_tag(mut r: Reader, parent: u64) -> (Node, bool) fails { BadXml } {
+    let b: [u8] = r.src
+    let n: u64 = b.len()
+    let i: u64 = r.at
+    while i < n && !is_name_end(b[i]) { i += 1 }
+    if i == r.at { fail bad(r.at, "a `<` that starts no tag") }
+    let node: Node = Node { kind: .Element, name: cut(r.src, r.at, i), parent }
+    loop {
+        let gap: u64 = i
+        while i < n && is_space(b[i]) { i += 1 }
+        if i >= n { fail bad(r.at, "a tag that never ends") }
+        if b[i] == '>' {
+            r.at = i + 1
+            return (move node, false)
+        }
+        if b[i] == '/' {
+            if i + 1 >= n || b[i + 1] != '>' { fail bad(i, "a stray `/` in a tag") }
+            r.at = i + 2
+            return (move node, true)
+        }
+        if gap == i { fail bad(i, "no space between attributes") }
+        let from: u64 = i
+        while i < n && !is_name_end(b[i]) { i += 1 }
+        if from == i { fail bad(i, "a character that can't be in a tag") }
+        let name: str = cut(r.src, from, i)
+        while i < n && is_space(b[i]) { i += 1 }
+        if i >= n || b[i] != '=' { fail bad(from, "an attribute without a value") }
+        i += 1
+        while i < n && is_space(b[i]) { i += 1 }
+        if i >= n || (b[i] != '"' && b[i] != '\'') { fail bad(from, "an attribute value without quotes") }
+        let end: u64 = std.bytes.find_byte(b, i + 1, n, b[i])
+        if end >= n { fail bad(i, "an attribute value that never ends") }
+        if std.bytes.find_byte(b, i + 1, end, '<') < end { fail bad(i, "a `<` in an attribute value") }
+        if node.has(name) { fail bad(from, "the same attribute twice") }
+        let value: str = r.decoded(i + 1, end, true)?
+        node.attrs.push(Attr { name: move name, value: move value })
+        i = end + 1
+    }
+}
+
+priv fn trim_ends(s: str) -> str { s.trim() }
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+/// Refuses an `encoding` that isn't UTF-8 or a part of it.
+priv fn check_encoding(decl: str) fails { BadXml } {
+    let at: u64 = decl.find("encoding") ?? return
+    let rest: view str = decl[at..]
+    let b: [u8] = rest
+    let i: u64 = 0
+    while i < b.len() && b[i] != '"' && b[i] != '\'' { i += 1 }
+    if i >= b.len() { return }
+    let end: u64 = std.bytes.find_byte(b, i + 1, b.len(), b[i])
+    if end >= b.len() { return }
+    let name: str = lower(rest[i + 1..end])
+    match name {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => (),
+        _ => fail bad(0, "the encoding $name; only UTF-8 is supported"),
+    }
+}
+
+/// ASCII letters of `s` in lower case.
+pub fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii(b: [u8]) -> bool {
+    for c in b {
+        if c >= 128 { return false }
+    }
+    true
+}
+
+pub fn parse(text: str) -> Doc fails { BadXml } {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let r: Reader = Reader { src: text.clone(), at: start }
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let nodes: Vec<Node> = Vec.with_capacity(64)
+    nodes.push(Node { kind: .Root })
+    // The open elements, and for each whether white space inside it counts.
+    let open: Vec<u64> = [0]
+    let keeps: Vec<bool> = [false]
+    let seen_root: bool = false
+    while r.at < n {
+        let parent: u64 = open[open.len() - 1]
+        let i: u64 = r.at
+        if b[i] != '<' {
+            let end: u64 = std.bytes.find_byte(b, i, n, '<')
+            let value: str = r.decoded(i, end, false)?
+            let keep: bool = keeps[keeps.len() - 1]
+            if !keep { value = trim_ends(value) }
+            if !value.is_empty() {
+                if parent == 0 { fail bad(i, "text outside the root element") }
+                nodes.push(Node { kind: .Text, text: move value, parent, end: nodes.len() + 1 })
+            }
+            r.at = end
+        } else if std.bytes.starts_with(b[i..], "<!--") {
+            let end: u64 = r.seek("-->", i + 4, "a comment that never ends")?
+            nodes.push(Node { kind: .Comment, text: cut(text, i + 4, end), parent, end: nodes.len() + 1 })
+            r.at = end + 3
+        } else if std.bytes.starts_with(b[i..], "<![CDATA[") {
+            let end: u64 = r.seek("]]>", i + 9, "a CDATA section that never ends")?
+            if parent == 0 { fail bad(i, "text outside the root element") }
+            nodes.push(Node { kind: .Cdata, text: cut(text, i + 9, end), parent, end: nodes.len() + 1 })
+            r.at = end + 3
+        } else if std.bytes.starts_with(b[i..], "<!DOCTYPE") {
+            if seen_root { fail bad(i, "a doctype after the root element") }
+            let .Some(end) = doctype_end(b, i + 9) else { fail bad(i, "a doctype that never ends") }
+            r.read_entities(i, end)
+            nodes.push(Node { kind: .Doctype, text: cut(text, i + 9, end), parent, end: nodes.len() + 1 })
+            r.at = end + 1
+        } else if std.bytes.starts_with(b[i..], "<?") {
+            let end: u64 = r.seek("?>", i + 2, "a processing instruction that never ends")?
+            let j: u64 = i + 2
+            while j < end && !is_space(b[j]) { j += 1 }
+            let name: str = cut(text, i + 2, j)
+            if name == "xml" && !is_ascii(b) { check_encoding(text[j..end])? }
+            nodes.push(Node { kind: .Pi, name: move name, text: trim_ends(text[j..end]), parent, end: nodes.len() + 1 })
+            r.at = end + 2
+        } else if std.bytes.starts_with(b[i..], "</") {
+            let end: u64 = std.bytes.find_byte(b, i, n, '>')
+            if end >= n { fail bad(i, "an end tag that never ends") }
+            let name: view str = text[i + 2..end]
+            if parent == 0 || name.trim_view() != nodes[parent].name { fail bad(i, "an end tag that matches no open element") }
+            nodes[parent].end = nodes.len()
+            open.truncate(open.len() - 1)
+            keeps.truncate(keeps.len() - 1)
+            r.at = end + 1
+        } else {
+            if parent == 0 && seen_root { fail bad(i, "a second root element") }
+            seen_root = true
+            r.at = i + 1
+            let tag: (Node, bool) = r.read_tag(parent)?
+            let closed: bool = tag.1
+            let node: Node = tag.0
+            let at: u64 = nodes.len()
+            node.end = at + 1
+            let keep: bool = keeps[keeps.len() - 1] || is_text_elem(node.name)
+            nodes.push(move node)
+            if !closed {
+                open.push(at)
+                keeps.push(keep)
+            }
+        }
+    }
+    if open.len() > 1 { fail bad(n, "an element that is never closed: <${nodes[open[open.len() - 1]].name}>") }
+    if !seen_root { fail bad(n, "no root element") }
+    nodes[0].end = nodes.len()
+    Doc { nodes: move nodes }
+}
+
+pub struct WriteOptions {
+    pub pretty: bool = false
+    pub indent: u64 = 4
+    pub final_newline: bool = false
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, s: str, attr: bool) {
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let to: str = if c == '&' {
+            "&amp;"
+        } else if c == '<' {
+            "&lt;"
+        } else if c == '\r' {
+            "&#13;"
+        } else if attr && c == '"' {
+            "&quot;"
+        } else if attr && c == '\n' {
+            "&#10;"
+        } else if attr && c == '\t' {
+            "&#9;"
+        } else if !attr && c == '>' && i > 1 && b[i - 1] == ']' && b[i - 2] == ']' {
+            "&gt;"
+        } else {
+            ""
+        }
+        if !to.is_empty() {
+            out.push_bytes(b[from..i])
+            out.push_str(to)
+            from = i + 1
+        }
+    }
+    out.push_bytes(b[from..])
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, o: WriteOptions, level: u64) {
+    if o.pretty {
+        for _i in 0..level * o.indent { out.push_byte(' ') }
+    }
+}
+
+/// Writes the document. White space from `pretty` never goes inside text.
+pub fn write(d: Doc, o: WriteOptions, mut out: std.bytes.Bytes) {
+    // Open elements, and how many of the outermost ones may be broken over lines.
+    let open: Vec<u64> = []
+    let loose: u64 = 0
+    let i: u64 = 1
+    let n: u64 = d.nodes.len()
+    loop {
+        while !open.is_empty() {
+            let top: u64 = open[open.len() - 1]
+            if i < d.nodes[top].end { break }
+            open.truncate(open.len() - 1)
+            let was_loose: bool = loose > open.len()
+            if was_loose {
+                loose = open.len()
+                push_indent(mut out, o, open.len())
+            }
+            out.push_str("</")
+            out.push_str(d.nodes[top].name)
+            out.push_byte('>')
+            if o.pretty && loose == open.len() { out.push_byte('\n') }
+        }
+        if i >= n { break }
+        if d.nodes[i].gone {
+            i = d.nodes[i].end
+            continue
+        }
+        let breaks: bool = o.pretty && loose == open.len()
+        if breaks { push_indent(mut out, o, open.len()) }
+        let opened: bool = false
+        match d.nodes[i].kind {
+            .Element => {
+                out.push_byte('<')
+                out.push_str(d.nodes[i].name)
+                for a in d.nodes[i].attrs {
+                    out.push_byte(' ')
+                    out.push_str(a.name)
+                    out.push_str("=\"")
+                    push_escaped(mut out, a.value, true)
+                    out.push_byte('"')
+                }
+                if d.is_empty_node(i) {
+                    out.push_str("/>")
+                } else {
+                    out.push_byte('>')
+                    opened = true
+                    if loose == open.len() && !is_text_elem(d.nodes[i].name) { loose += 1 }
+                    open.push(i)
+                }
+            },
+            .Text => push_escaped(mut out, d.nodes[i].text, false),
+            .Cdata => {
+                out.push_str("<![CDATA[")
+                out.push_str(d.nodes[i].text)
+                out.push_str("]]>")
+            },
+            .Comment => {
+                out.push_str("<!--")
+                out.push_str(d.nodes[i].text)
+                out.push_str("-->")
+            },
+            .Pi => {
+                out.push_str("<?")
+                out.push_str(d.nodes[i].name)
+                if !d.nodes[i].text.is_empty() { out.push_byte(' ') }
+                out.push_str(d.nodes[i].text)
+                out.push_str("?>")
+            },
+            .Doctype => {
+                out.push_str("<!DOCTYPE")
+                out.push_str(d.nodes[i].text)
+                out.push_byte('>')
+            },
+            .Root => (),
+        }
+        if o.pretty && loose == open.len() && (breaks || opened) { out.push_byte('\n') }
+        i = if opened || d.nodes[i].kind != .Element { i + 1 } else { d.nodes[i].end }
+    }
+    if o.final_newline && out.len() > 0 && out.view_of()[out.len() - 1] != '\n' { out.push_byte('\n') }
+}

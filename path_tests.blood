@@ -1,0 +1,87 @@
+namespace svgo
+
+priv fn go(s: str) -> str { go_with(s, PathRules {}) }
+
+priv fn go_with(s: str, r: PathRules) -> str { shorten_path(s, r) ?? "=" }
+
+test "lines become short" {
+    assert go("M 10 10 L 20 10 L 20 20 L 10 20 Z") == "M10 10h10v10H10z"
+    assert go("M 10,50 l 0,0 20,30") == "m10 50 20 30"
+    assert go("M 0.5 0.5 L 0.25 0.75") == "M.5.5.25.75"
+    assert go("M0 0h10h20h-5") == "M0 0h30-5"
+    assert go("M 1.23456 2.34567 L 3.45678 4.56789") == "m1.235 2.346 2.222 2.222"
+}
+
+test "curves become short" {
+    assert go("M 0 0 C 0 0 10 10 20 0 C 30 -10 40 0 40 0") == "M0 0s10 10 20 0 20 0 20 0"
+    assert go("M 0 0 C 10 10 20 20 30 30") == "m0 0 30 30"
+    assert go("M 0 12 C 4 4 8 4 12 12") == "M0 12q6-12 12 0"
+    assert go("M 0 0 Q 10 10 20 0 Q 30 -10 40 0") == "M0 0q10 10 20 0t20 0"
+}
+
+test "a circle drawn with curves becomes two arcs" {
+    let s: str = "M 12 6 C 12 9.3137 9.3137 12 6 12 C 2.6863 12 0 9.3137 0 6 C 0 2.6863 2.6863 0 6 0 C 9.3137 0 12 2.6863 12 6 z"
+    assert go(s) == "M12 6A6 6 0 1 1 0 6a6 6 0 0 1 12 0"
+    let kept: str = go_with(s, PathRules { marker: true })
+    assert !kept.contains("a")
+}
+
+test "an almost closed arc is not lost" {
+    let s: str = "M 10.00000 10.00000 A 5.00000 5.00000 0 1 1 9.99990 10.00000"
+    // Three digits would join the ends and lose the circle.
+    assert go(s) == "M10 10a5 5 0 1 1-.0001 0"
+}
+
+test "a stroke keeps what it can show" {
+    let dot: str = "M 10 10 L 10 10"
+    assert go_with(dot, PathRules { stroke: true, cap: true, safe_z: false }) == "M10 10h0"
+    assert go(dot) == "M10 10"
+    let open: str = "M 0 0 L 10 0 L 10 10 L 0 0"
+    assert go_with(open, PathRules { stroke: true, safe_z: false }) == "M0 0h10v10L0 0"
+    assert go(open) == "M0 0h10v10z"
+}
+
+test "a shorthand keeps its curve when the one before it changes" {
+    // The straight curve becomes a line, after which `s` would start flat.
+    let out: str = go("M 0 0 C 10 0 20 0 30 0 S 40 20 60 20")
+    assert out == "M0 0h30c10 0 10 20 30 20"
+    // A zero curve goes, and `s` must not mirror the one before it.
+    assert go("M 0 0 C 5 9 9 9 12 0 c 0 0 0 0 0 0 s 9 9 12 0") == "M0 0c5 9 9 9 12 0 0 0 9 9 12 0"
+}
+
+test "broken path data is left alone" {
+    assert go("M 10 10 L 20") == "="
+    assert go("L 10 10") == "="
+    assert go("M 10 10 X 5") == "="
+    assert go("M 0 0 A 5 5 0 2 0 10 10") == "="
+    assert go("") == "="
+    assert go("M 1,,2") == "="
+    assert go("M 0 0 z 5 5") == "="
+}
+
+test "flags may touch what follows" {
+    assert go("M 0 0 a 5 5 0 0110 10") == "M0 0a5 5 0 0 1 10 10"
+}
+
+test "a smooth curve back to its start is kept if it swings out" {
+    assert go("M 0.0 0.0 Q 10.0 0.0 10.0 10.0 t 0 0 t 5 5") == "M0 0q10 0 10 10t0 0 5 5"
+    assert go("M 0.0 0.0 C 9.0 0.0 10.0 3.0 10.0 10.0 s 0 0 0 0 l 5 8") == "M0 0c9 0 10 3 10 10s0 0 0 0l5 8"
+}
+
+test "closing a single point is kept only where a cap shows it" {
+    assert go("M 10.0 10.0 z") == "M10 10"
+    assert go_with("M 10.0 10.0 z", PathRules { stroke: true, cap: true }) == "M10 10z"
+}
+
+test "very long paths return to absolute coordinates now and then" {
+    let d: str = "M 1000 1000"
+    for k in 0..600 { d = "$d l 1.0 ${k % 2 + 1}" }
+    let out: str = go(d)
+    let count: u64 = 0
+    for c in std.bytes.of_str(out) { if c == 'L' { count += 1 } }
+    assert count == 4
+}
+
+test "a closing command stays when a curve goes on from it" {
+    assert go("M 0.0 0.0 Q 0 9 9 9 T 0 0 z t 0 0 M 5 5 h 4") == "M0 0q0 9 9 9T0 0zm5 5h4"
+}

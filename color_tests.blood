@@ -1,0 +1,36 @@
+namespace svgo
+
+priv fn short(s: str) -> str { shorten_color(s) ?? "-" }
+
+test "colours take their shortest form" {
+    assert short("#FF0000") == "red"
+    assert short("rgb(255, 0 , 0)") == "red"
+    assert short("rgb(100%,0%,0%)") == "red"
+    assert short("rgb(64 64 64)") == "#404040"
+    assert short("rgb(300,-20,127.5)") == "#ff0080"
+    assert short("#AABBCC") == "#abc"
+    assert short("Black") == "#000"
+    assert short("white") == "#fff"
+    assert short("#808080") == "gray"
+    assert short("#D2B48C") == "tan"
+    assert short("lightgoldenrodyellow") == "#fafad2"
+    assert short("fuchsia") == "#f0f"
+}
+
+test "anything else is left alone" {
+    assert short("none") == "-"
+    assert short("currentColor") == "-"
+    assert short("url(#Red)") == "-"
+    assert short("rgb(1,2)") == "-"
+    assert short("rgb(1,2,3,4)") == "-"
+    assert short("#12345678") == "-"
+    assert short("rgba(0,0,0,.5)") == "-"
+}
+
+test "every name keeps its colour" {
+    for c in NAMED_COLORS {
+        let s: str = color_text(c.rgb)
+        assert (read_hex(s) ?? read_name(s) ?? 0xffffffff) == c.rgb
+        assert s.len() <= 7
+    }
+}

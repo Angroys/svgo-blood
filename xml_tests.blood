@@ -1,0 +1,54 @@
+namespace svgo
+
+priv fn trip(s: str) -> str { trip_with(s, WriteOptions {}) }
+
+priv fn trip_with(s: str, o: WriteOptions) -> str {
+    try {
+        let d: Doc = parse(s)?
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        write(d, o, mut out)
+        out.to_str() ?? "not UTF-8"
+    } catch {
+        BadXml { at, why } => "$at: $why",
+    }
+}
+
+test "documents survive a round trip" {
+    let s: str = "<?xml version=\"1.0\"?><!DOCTYPE svg><svg a=\"1\"><!--c--><g><path d=\"M0 0\"/></g><![CDATA[<x>]]></svg>"
+    assert trip(s) == s
+}
+
+test "white space goes except in text" {
+    assert trip("<svg>\n <g>\n </g> <text> a <a> b </a> </text>\n</svg>\n") == "<svg><g/><text> a <a> b </a> </text></svg>"
+    assert trip("<svg><foreignObject><p>a <b>b</b> c</p></foreignObject></svg>") == "<svg><foreignObject><p>a <b>b</b> c</p></foreignObject></svg>"
+}
+
+test "entities are decoded and written back" {
+    assert trip("<svg a='&quot;&#x41;&apos;&#10;x\ny'>&lt;&amp;&#233;</svg>") == "<svg a=\"&quot;A'&#10;x y\">&lt;&amp;é</svg>"
+    assert trip("<!DOCTYPE svg [<!ENTITY ns 'http://a'> <!ENTITY b \"&ns;/b\">]><svg a=\"&b;\"/>").ends_with("<svg a=\"http://a/b\"/>")
+}
+
+test "broken documents are refused" {
+    assert trip("<svg><g></svg>") == "8: an end tag that matches no open element"
+    assert trip("<svg><g>") == "8: an element that is never closed: <g>"
+    assert trip("<svg a=1/>").contains("without quotes")
+    assert trip("<svg a='1' a='2'/>").contains("twice")
+    assert trip("<svg>&nope;</svg>").contains("doesn't define")
+    assert trip("<svg>&#0;</svg>").contains("no character")
+    assert trip("<svg/><svg/>").contains("second root")
+    assert trip("hello").contains("outside the root")
+    assert trip("").contains("no root element")
+    assert trip("<svg><!-- a </svg>").contains("comment that never ends")
+    assert trip("<!DOCTYPE s [<!ENTITY a '&a;'>]><s>&a;</s>").contains("expand too far")
+    assert trip("<!DOCTYPE s [<!ENTITY a '<g/>'>]><s>&a;</s>").contains("holds markup")
+    assert trip("<?xml version='1.0' encoding='ISO-8859-1'?><svg>é</svg>").contains("only UTF-8")
+}
+
+test "pretty output leaves text alone" {
+    let o: WriteOptions = WriteOptions { pretty: true, indent: 2, final_newline: true }
+    assert trip_with("<svg><g><path/></g><text>a<tspan>b</tspan></text></svg>", o) == "<svg>\n  <g>\n    <path/>\n  </g>\n  <text>a<tspan>b</tspan></text>\n</svg>\n"
+}
+
+test "a byte order mark is dropped" {
+    assert trip("\u{feff}<svg/>") == "<svg/>"
+}

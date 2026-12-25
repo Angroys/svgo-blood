@@ -1,0 +1,713 @@
+/// The clean-up steps, each named after the SVGO plugin it stands in for.
+namespace svgo
+
+/// What a document contains that limits which steps are safe.
+@derive(Copy)
+pub struct Facts {
+    /// Style sheets or scripts, whose effect isn't worked out here.
+    css: bool = false
+    /// A style sheet that can tell elements apart by their position, or a script.
+    positions: bool = false
+    /// A style sheet that selects by attribute, or a script.
+    attr_selectors: bool = false
+    css_filter: bool = false
+    animated: bool = false
+    has_filter: bool = false
+    has_inherit: bool = false
+    stroke: bool = false
+    cap: bool = false
+    marker: bool = false
+}
+
+/// What `use` elements point at.
+pub struct Uses { ids: Set<str> }
+
+priv fn is_href(name: str) -> bool { name == "href" || name.ends_with(":href") }
+
+/// Whether `a` names a thing outside the SVG vocabulary, such as `inkscape:label`.
+priv fn prefix_of(name: str) -> Option<view str> {
+    let b: [u8] = name
+    let at: u64 = std.bytes.find_byte(b, 0, b.len(), ':')
+    if at >= b.len() { return .None }
+    .Some(name[..at])
+}
+
+pub fn gather_uses(d: Doc) -> Uses {
+    let ids: Set<str> = Set.new()
+    for n in d.nodes {
+        if n.kind == .Element && n.name == "use" {
+            for a in n.attrs {
+                if is_href(a.name) && a.value.starts_with("#") { let _ = ids.insert(cut(a.value, 1, a.value.len())) }
+            }
+        }
+    }
+    Uses { ids: move ids }
+}
+
+priv fn note_css(mut f: Facts, css: str) {
+    f.css = true
+    if css.contains("[") { f.attr_selectors = true }
+    if css.contains("+") || css.contains("~") || css.contains("-child") || css.contains("-of-type") || css.contains(":empty") || css.contains(":only") || css.contains(":has") || css.contains("@import") { f.positions = true }
+    if css.contains("filter") { f.css_filter = true }
+    if css.contains("inherit") { f.has_inherit = true }
+    if css.contains("stroke") { f.stroke = true }
+    if css.contains("linecap") { f.cap = true }
+    if css.contains("marker") { f.marker = true }
+}
+
+pub fn gather_facts(d: Doc) -> Facts {
+    let f: Facts = Facts {}
+    for i in 0..d.nodes.len() {
+        let kind: Kind = d.nodes[i].kind
+        if kind == .Pi && d.nodes[i].name == "xml-stylesheet" {
+            f = Facts { css: true, positions: true, attr_selectors: true, css_filter: true, has_inherit: true, stroke: true, cap: true, marker: true, ..f }
+        }
+        if kind != .Element { continue }
+        match d.nodes[i].name {
+            "script" => { f = Facts { css: true, positions: true, attr_selectors: true, css_filter: true, has_inherit: true, stroke: true, cap: true, marker: true, ..f } },
+            "filter" => { f.has_filter = true },
+            _ => (),
+        }
+        if d.nodes[i].name == "style" || d.nodes[i].name.ends_with(":style") {
+            for k in i + 1..d.nodes[i].end { note_css(mut f, d.nodes[k].text) }
+        }
+        for a in d.nodes[i].attrs {
+            if a.value == "inherit" { f.has_inherit = true }
+            if a.name == "stroke" && a.value != "none" { f.stroke = true }
+            if a.name == "stroke-linecap" && a.value != "butt" { f.cap = true }
+            if a.name.starts_with("marker") && a.name != "markerUnits" && a.name != "markerWidth" && a.name != "markerHeight" { f.marker = true }
+            if a.name == "style" {
+                if a.value.contains("inherit") { f.has_inherit = true }
+                if a.value.contains("stroke") { f.stroke = true }
+                if a.value.contains("linecap") { f.cap = true }
+                if a.value.contains("marker") { f.marker = true }
+            }
+            if a.name == "attributeName" {
+                f.animated = true
+                if a.value.starts_with("stroke") {
+                    f.stroke = true
+                    f.cap = true
+                }
+                if a.value.starts_with("marker") { f.marker = true }
+            }
+        }
+    }
+    f
+}
+
+// ---- removing whole nodes
+
+/// `removeDoctype`, `removeXMLProcInst`, `removeComments`, `removeMetadata` and `removeDesc`.
+pub fn remove_extras(mut d: Doc, f: Facts) {
+    for i in 1..d.nodes.len() {
+        let gone: bool = match d.nodes[i].kind {
+            // A doctype may also declare default attributes.
+            .Doctype => !d.nodes[i].text.contains("<!ATTLIST"),
+            .Pi => d.nodes[i].name == "xml",
+            .Comment => !d.nodes[i].text.trim_view().starts_with("!"),
+            .Element => match d.nodes[i].name {
+                "metadata" => !f.positions,
+                "desc" => !f.positions && is_tool_desc(d, i),
+                _ => false,
+            },
+            _ => false,
+        }
+        if gone { d.nodes[i].gone = true }
+    }
+}
+
+/// Whether a description is empty or only names the tool that made the file.
+priv fn is_tool_desc(d: Doc, i: u64) -> bool {
+    if d.is_empty_node(i) { return true }
+    let t: view str = d.nodes[i + 1].text
+    d.nodes[i + 1].kind == .Text && (t.starts_with("Created with") || t.starts_with("Created using"))
+}
+
+priv fn is_editor_ns(uri: str) -> bool {
+    match uri {
+        "http://creativecommons.org/ns#"
+        | "http://inkscape.sourceforge.net/DTD/sodipodi-0.dtd"
+        | "http://krita.org/namespaces/svg/krita"
+        | "http://ns.adobe.com/AdobeIllustrator/10.0/"
+        | "http://ns.adobe.com/AdobeSVGViewerExtensions/3.0/"
+        | "http://ns.adobe.com/Extensibility/1.0/"
+        | "http://ns.adobe.com/Flows/1.0/"
+        | "http://ns.adobe.com/GenericCustomNamespace/1.0/"
+        | "http://ns.adobe.com/Graphs/1.0/"
+        | "http://ns.adobe.com/ImageReplacement/1.0/"
+        | "http://ns.adobe.com/SaveForWeb/1.0/"
+        | "http://ns.adobe.com/Variables/1.0/"
+        | "http://ns.adobe.com/XPath/1.0/"
+        | "http://purl.org/dc/elements/1.1/"
+        | "http://schemas.microsoft.com/visio/2003/SVGExtensions/"
+        | "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+        | "http://taptrix.com/vectorillustrator/svg_extensions"
+        | "http://www.bohemiancoding.com/sketch/ns"
+        | "http://www.figma.com/figma/ns"
+        | "http://www.inkscape.org/namespaces/inkscape"
+        | "http://www.serif.com/"
+        | "http://www.vector.evaxdesign.sk"
+        | "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        | "https://boxy-svg.com" => true,
+        _ => false,
+    }
+}
+
+priv fn has_prefix_in(name: str, prefixes: Vec<str>) -> bool {
+    if prefixes.is_empty() { return false }
+    let .Some(p) = prefix_of(name) else { return false }
+    for q in prefixes {
+        if q == p { return true }
+    }
+    false
+}
+
+/// `removeEditorsNSData`: what Inkscape, Illustrator, Sketch and others keep for themselves.
+pub fn remove_editor_data(mut d: Doc, f: Facts) {
+    if f.positions || f.attr_selectors { return }
+    let prefixes: Vec<str> = []
+    let i: u64 = 1
+    while i < d.nodes.len() {
+        if d.nodes[i].kind == .Element && !d.nodes[i].gone {
+            if d.nodes[i].name == "svg" {
+                for a in d.nodes[i].attrs {
+                    if a.name.starts_with("xmlns:") && is_editor_ns(a.value) { prefixes.push(cut(a.name, 6, a.name.len())) }
+                }
+                d.nodes[i].attrs.retain { a => !(a.name.starts_with("xmlns:") && is_editor_ns(a.value)) }
+            }
+            if !prefixes.is_empty() {
+                d.nodes[i].attrs.retain { a => !has_prefix_in(a.name, prefixes) }
+                if has_prefix_in(d.nodes[i].name, prefixes) { d.nodes[i].gone = true }
+            }
+        }
+        i = d.after(i)
+    }
+}
+
+/// `removeEmptyText`.
+pub fn remove_empty_text(mut d: Doc, f: Facts) {
+    if f.positions { return }
+    for i in 1..d.nodes.len() {
+        if d.nodes[i].kind != .Element { continue }
+        let gone: bool = match d.nodes[i].name {
+            "text" | "tspan" => d.is_empty_node(i),
+            "tref" => d.is_empty_node(i) && !d.nodes[i].has("xlink:href") && !d.nodes[i].has("href"),
+            _ => false,
+        }
+        if gone { d.nodes[i].gone = true }
+    }
+}
+
+/// `removeEmptyContainers`, inner ones first, and then `use` elements that showed one.
+pub fn remove_empty_containers(mut d: Doc, f: Facts) {
+    if f.positions { return }
+    let ids: Set<str> = Set.new()
+    for back in 1..d.nodes.len() {
+        let i: u64 = d.nodes.len() - back
+        if d.nodes[i].kind != .Element || d.nodes[i].gone { continue }
+        let container: bool = match d.nodes[i].name {
+            "a" | "defs" | "foreignObject" | "marker" | "missing-glyph" | "switch" | "symbol" => true,
+            "pattern" => d.nodes[i].attrs.is_empty(),
+            // An empty mask hides what it is put on.
+            "mask" => !d.nodes[i].has("id"),
+            // A filter can paint on an empty group.
+            "g" => !d.nodes[i].has("filter") && !f.css_filter && !(d.nodes[i].attr("style") ?? "").contains("filter"),
+            _ => false,
+        }
+        if !container || !d.is_empty_node(i) || d.nodes[d.nodes[i].parent].name == "switch" { continue }
+        if d.nodes[i].attr("id") is .Some(id) { let _ = ids.insert(id.to_owned()) }
+        d.nodes[i].gone = true
+    }
+    if ids.len() == 0 { return }
+    for i in 1..d.nodes.len() {
+        if d.nodes[i].kind != .Element || d.nodes[i].name != "use" { continue }
+        let empty: bool = false
+        for a in d.nodes[i].attrs {
+            if is_href(a.name) && a.value.starts_with("#") && ids.contains(cut(a.value, 1, a.value.len())) { empty = true }
+        }
+        if empty { d.nodes[i].gone = true }
+    }
+}
+
+// ---- attributes
+
+/// Attributes whose exact text matters to someone, so they are kept as they are.
+priv fn is_verbatim(name: str) -> bool { name == "unicode" || name.starts_with("data-") || name.starts_with("aria-") }
+
+/// `cleanupAttrs`: trims values and joins runs of spaces.
+pub fn trim_attrs(mut d: Doc, f: Facts) {
+    if f.attr_selectors { return }
+    for n in mut d.nodes {
+        for a in mut n.attrs {
+            if is_verbatim(a.name) { continue }
+            let b: [u8] = a.value
+            let quoted: bool = false
+            let untidy: bool = false
+            for i in 0..b.len() {
+                if b[i] == '"' || b[i] == '\'' { quoted = true }
+                if b[i] == ' ' && (i == 0 || i + 1 == b.len() || b[i + 1] == ' ') { untidy = true }
+            }
+            if !untidy { continue }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+            for i in 0..b.len() {
+                // Inside quotes, as in a font's name, spaces count.
+                if !quoted && b[i] == ' ' && i + 1 < b.len() && b[i + 1] == ' ' { continue }
+                out.push_byte(b[i])
+            }
+            let tidy: str = out.to_str() ?? ""
+            a.value = trim_ends(tidy)
+        }
+    }
+}
+
+/// `removeEmptyAttrs`. An empty condition such as `systemLanguage` hides its element, and an
+/// empty link or time still means something.
+pub fn remove_empty_attrs(mut d: Doc, f: Facts) {
+    if f.attr_selectors { return }
+    for n in mut d.nodes {
+        if n.name.starts_with("animate") || n.name == "set" { continue }
+        n.attrs.retain { a =>
+            !a.value.is_empty() || is_href(a.name) || is_verbatim(a.name) || a.name.starts_with("xmlns")
+                || a.name == "requiredExtensions" || a.name == "requiredFeatures" || a.name == "systemLanguage"
+        }
+    }
+}
+
+/// Attributes that hold one number, with or without a unit.
+priv fn is_number_attr(name: str) -> bool {
+    match name {
+        "x" | "y" | "z" | "x1" | "y1" | "x2" | "y2" | "width" | "height" | "r" | "rx" | "ry"
+        | "cx" | "cy" | "fx" | "fy" | "fr" | "dx" | "dy" | "offset" | "opacity" | "fill-opacity"
+        | "stroke-opacity" | "stop-opacity" | "flood-opacity" | "stroke-width" | "stroke-miterlimit"
+        | "stroke-dashoffset" | "stroke-dasharray" | "font-size" | "letter-spacing" | "word-spacing"
+        | "stdDeviation" | "markerWidth" | "markerHeight" | "refX" | "refY" | "startOffset"
+        | "textLength" | "k1" | "k2" | "k3" | "k4" | "azimuth" | "elevation" | "radius" => true,
+        _ => false,
+    }
+}
+
+/// `value` rounded and in the shorter of its own unit and pixels, or `.None`.
+priv fn shorten_length(value: str, digits: u64) -> Option<str> {
+    let i: u64 = 0
+    let .Some(v) = read_num(value, mut i) else { return .None }
+    if v.abs() > 1000000000.0 { return .None }
+    let unit: view str = value[i..]
+    let known: bool = match unit {
+        "" | "px" | "pt" | "pc" | "mm" | "cm" | "in" | "em" | "ex" | "%" => true,
+        _ => false,
+    }
+    if !known { return .None }
+    if unit_px(unit) is .Some(k) {
+        let px: str = num_text(to_fixed_away(v * k, digits), digits)
+        if px.len() < value.len() || unit == "px" { return .Some(move px) }
+    }
+    let out: str = num_text(to_fixed_away(v, digits), digits)
+    out.push(unit)
+    .Some(move out)
+}
+
+/// `cleanupNumericValues`, and the same for `viewBox` and `points`.
+pub fn shorten_numbers(mut d: Doc, f: Facts, digits: u64) {
+    if f.attr_selectors { return }
+    for n in mut d.nodes {
+        if n.kind != .Element { continue }
+        for a in mut n.attrs {
+            if a.name == "viewBox" || a.name == "points" {
+                let nums: Vec<f64> = read_list(a.value) ?? []
+                let fits: bool = if a.name == "viewBox" { nums.len() == 4 } else { nums.len() > 0 && nums.len() % 2 == 0 }
+                if !fits { continue }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.value.len())
+                let huge: bool = false
+                for i in 0..nums.len() {
+                    let v: f64 = to_fixed_away(nums[i], digits)
+                    if v.abs() > 1000000000.0 { huge = true }
+                    if i > 0 && (v >= 0.0 || a.name == "viewBox") { out.push_byte(' ') }
+                    push_num(mut out, v, digits)
+                }
+                if !huge && out.len() < a.value.len() { a.value = out.to_str() ?? "" }
+            } else if is_number_attr(a.name) {
+                if shorten_length(a.value, digits) is .Some(s) && s.len() < a.value.len() { a.value = s.clone() }
+            }
+        }
+    }
+}
+
+/// `convertColors`.
+pub fn shorten_colors(mut d: Doc, f: Facts) {
+    if f.attr_selectors { return }
+    for n in mut d.nodes {
+        for a in mut n.attrs {
+            if is_color_attr(a.name) && shorten_color(a.value) is .Some(s) && s.len() <= a.value.len() { a.value = s.clone() }
+        }
+    }
+}
+
+/// The value a presentation attribute has when nothing sets it.
+priv fn style_default(name: str) -> str {
+    match name {
+        "clip" | "color-rendering" | "shape-rendering" | "text-rendering" | "image-rendering" | "kerning"
+        | "glyph-orientation-vertical" | "dominant-baseline" => "auto",
+        "clip-path" | "mask" | "stroke" | "stroke-dasharray" | "vector-effect" | "marker-start" | "marker-mid"
+        | "marker-end" | "font-size-adjust" | "text-decoration" => "none",
+        "clip-rule" | "fill-rule" => "nonzero",
+        "opacity" | "stop-opacity" | "fill-opacity" | "stroke-width" | "stroke-opacity" => "1",
+        "stop-color" | "fill" => "#000",
+        "stroke-linecap" => "butt",
+        "stroke-linejoin" => "miter",
+        "stroke-miterlimit" => "4",
+        "stroke-dashoffset" => "0",
+        "paint-order" | "font-style" | "font-variant" | "font-weight" | "font-stretch" | "letter-spacing"
+        | "word-spacing" | "unicode-bidi" => "normal",
+        "display" => "inline",
+        "visibility" => "visible",
+        "color-interpolation" => "sRGB",
+        "color-interpolation-filters" => "linearRGB",
+        "font-size" => "medium",
+        "text-anchor" => "start",
+        "text-overflow" => "clip",
+        "writing-mode" => "lr-tb",
+        "glyph-orientation-horizontal" => "0deg",
+        "direction" => "ltr",
+        "alignment-baseline" | "baseline-shift" => "baseline",
+        _ => "",
+    }
+}
+
+/// Whether children take a presentation attribute from their parent.
+priv fn is_inherited(name: str) -> bool {
+    match name {
+        "clip" | "clip-path" | "mask" | "opacity" | "stop-color" | "stop-opacity" | "vector-effect" | "display"
+        | "text-decoration" | "text-overflow" | "unicode-bidi" | "alignment-baseline" | "baseline-shift" => false,
+        _ => true,
+    }
+}
+
+/// The value an attribute of one kind of element has when it's left out, or "".
+priv fn own_default(elem: str, name: str) -> str {
+    match elem {
+        "a" => if name == "target" { "_self" } else { "" },
+        "circle" | "ellipse" => if name == "cx" || name == "cy" { "0" } else { "" },
+        "clipPath" => if name == "clipPathUnits" { "userSpaceOnUse" } else { "" },
+        "filter" => match name {
+            "primitiveUnits" => "userSpaceOnUse",
+            "x" | "y" => "-10%",
+            "width" | "height" => "120%",
+            _ => "",
+        },
+        "foreignObject" | "rect" | "use" | "text" => match name {
+            "x" | "y" => "0",
+            "lengthAdjust" => if elem == "text" { "spacing" } else { "" },
+            _ => "",
+        },
+        "image" => match name {
+            "x" | "y" => "0",
+            "preserveAspectRatio" => "xMidYMid meet",
+            _ => "",
+        },
+        "line" => match name {
+            "x1" | "y1" | "x2" | "y2" => "0",
+            _ => "",
+        },
+        "linearGradient" => match name {
+            "x1" | "y1" | "y2" => "0",
+            "x2" => "100%",
+            "spreadMethod" => "pad",
+            _ => "",
+        },
+        "radialGradient" => match name {
+            "gradientUnits" => "objectBoundingBox",
+            "cx" | "cy" | "r" => "50%",
+            _ => "",
+        },
+        "marker" => match name {
+            "markerUnits" => "strokeWidth",
+            "refX" | "refY" => "0",
+            "markerWidth" | "markerHeight" => "3",
+            _ => "",
+        },
+        "mask" => match name {
+            "maskUnits" => "objectBoundingBox",
+            "maskContentUnits" => "userSpaceOnUse",
+            "x" | "y" => "-10%",
+            "width" | "height" => "120%",
+            _ => "",
+        },
+        "pattern" => match name {
+            "patternUnits" => "objectBoundingBox",
+            "patternContentUnits" => "userSpaceOnUse",
+            "x" | "y" | "width" | "height" => "0",
+            "preserveAspectRatio" => "xMidYMid meet",
+            _ => "",
+        },
+        "feBlend" => if name == "mode" { "normal" } else { "" },
+        "feColorMatrix" => if name == "type" { "matrix" } else { "" },
+        "feComposite" => match name {
+            "operator" => "over",
+            "k1" | "k2" | "k3" | "k4" => "0",
+            _ => "",
+        },
+        "feOffset" => if name == "dx" || name == "dy" { "0" } else { "" },
+        "feMorphology" => match name {
+            "operator" => "erode",
+            "radius" => "0",
+            _ => "",
+        },
+        "feTurbulence" => match name {
+            "numOctaves" => "1",
+            "seed" => "0",
+            "stitchTiles" => "noStitch",
+            "type" => "turbulence",
+            _ => "",
+        },
+        "style" => if name == "type" { "text/css" } else { "" },
+        "svg" => match name {
+            "x" | "y" => "0",
+            "width" | "height" => "100%",
+            "preserveAspectRatio" => "xMidYMid meet",
+            "zoomAndPan" => "magnify",
+            "version" => "1.1",
+            "baseProfile" => "none",
+            "contentScriptType" => "application/ecmascript",
+            "contentStyleType" => "text/css",
+            _ => "",
+        },
+        "symbol" => if name == "refX" || name == "refY" { "0" } else { "" },
+        "textPath" => match name {
+            "startOffset" => "0",
+            "method" => "align",
+            "spacing" => "exact",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+/// What an element takes from the ones above it.
+priv enum Above {
+    Unset
+    Set { value: str }
+    /// It can't be told, or it differs between uses.
+    Unknown
+}
+
+/// The value of property `name` in a `style` attribute, or `.None`.
+priv fn style_value(style: str, name: str) -> Option<str> {
+    if !style.contains(name) { return .None }
+    let found: Option<str> = .None
+    for part in style.split(";") {
+        let at: u64 = part.find(":") ?? continue
+        let key: view str = part[..at]
+        if key.trim_view() == name { found = .Some(trim_ends(part[at + 1..])) }
+    }
+    found
+}
+
+/// What node `i` itself says about `name`.
+priv fn own_value(d: Doc, i: u64, name: str) -> Option<str> {
+    if d.nodes[i].attr("style") is .Some(s) {
+        if style_value(s, name) is .Some(v) { return .Some(v.clone()) }
+    }
+    if d.nodes[i].attr(name) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+/// Finds the nearest node from `i` up that sets `name`. Past an element that a `use` shows,
+/// the answer depends on the `use`.
+priv fn look_up(d: Doc, from: u64, name: str, u: Uses, self_used: bool) -> Above {
+    let i: u64 = from
+    let used: bool = self_used
+    while i != 0 {
+        if own_value(d, i, name) is .Some(v) {
+            return if used { Above.Unknown } else { Above.Set { value: v.clone() } }
+        }
+        if d.nodes[i].attr("style") is .Some(s) {
+            // A shorthand such as `font` or `all` may set it too.
+            if style_value(s, "all") is .Some(_) { return .Unknown }
+            if name.starts_with("font") && style_value(s, "font") is .Some(_) { return .Unknown }
+            if name.starts_with("marker") && style_value(s, "marker") is .Some(_) { return .Unknown }
+        }
+        if u.ids.len() > 0 && is_used(d, i, u) { used = true }
+        // Skia lets what is in a mask inherit from the element that is masked.
+        match d.nodes[i].name {
+            "mask" | "pattern" | "marker" | "clipPath" => { used = true },
+            _ => (),
+        }
+        i = d.nodes[i].parent
+    }
+    if used { .Unknown } else { .Unset }
+}
+
+priv fn is_used(d: Doc, i: u64, u: Uses) -> bool {
+    if d.nodes[i].attr("id") is .Some(id) { u.ids.contains(id.to_owned()) } else { false }
+}
+
+/// Whether a value means the same on a parent and its child.
+priv fn is_absolute_value(name: str, v: str) -> bool {
+    if v.ends_with("em") || v.ends_with("ex") || v.ends_with("%") { return false }
+    match v {
+        "larger" | "smaller" | "bolder" | "lighter" | "inherit" => false,
+        _ => lower(v) != "currentcolor" && name != "font-size",
+    }
+}
+
+/// Whether removing attribute `k` of node `i` changes nothing.
+priv fn is_needless(d: Doc, i: u64, k: u64, f: Facts, u: Uses) -> bool {
+    let name: view str = d.nodes[i].attrs[k].name
+    let value: view str = d.nodes[i].attrs[k].value
+    let elem: view str = d.nodes[i].name
+    if elem == "font-face" || elem == "set" || elem.starts_with("animate") { return false }
+    let usual: str = own_default(elem, name)
+    if !usual.is_empty() {
+        if usual != value { return false }
+        // Gradients, patterns and filters may take it from the one they refer to.
+        if elem.ends_with("Gradient") || elem == "pattern" || elem == "filter" {
+            for a in d.nodes[i].attrs {
+                if is_href(a.name) { return false }
+            }
+        }
+        return true
+    }
+    let first: str = style_default(name)
+    if first.is_empty() && !is_plain_inherited(name) { return false }
+    if !is_inherited(name) {
+        return first == value && !f.has_inherit
+    }
+    if f.css || f.animated { return false }
+    let used: bool = u.ids.len() > 0 && is_used(d, i, u)
+    match look_up(d, d.nodes[i].parent, name, u, used) {
+        .Unset => !first.is_empty() && first == value,
+        .Set { value: above } => above == value && is_absolute_value(name, value),
+        .Unknown => false,
+    }
+}
+
+/// Inherited attributes that have no default worth naming.
+priv fn is_plain_inherited(name: str) -> bool {
+    match name {
+        "color" | "font-family" | "cursor" | "pointer-events" => true,
+        _ => false,
+    }
+}
+
+/// The part of `removeUnknownsAndDefaults` that drops values an element would have anyway.
+pub fn remove_defaults(mut d: Doc, f: Facts, u: Uses) {
+    if f.attr_selectors { return }
+    let i: u64 = 1
+    while i < d.nodes.len() {
+        if d.nodes[i].kind != .Element || d.nodes[i].gone {
+            i = d.after(i)
+            continue
+        }
+        // What is inside belongs to another language.
+        if d.nodes[i].name == "foreignObject" {
+            i = d.nodes[i].end
+            continue
+        }
+        if !d.nodes[i].has("id") && prefix_of(d.nodes[i].name) is .None {
+            let k: u64 = 0
+            while k < d.nodes[i].attrs.len() {
+                if is_needless(d, i, k, f, u) { let _ = d.nodes[i].attrs.remove(k) ?? break } else { k += 1 }
+            }
+        }
+        i += 1
+    }
+}
+
+/// `removeNonInheritableGroupAttrs`: what a group can't use and its children don't get.
+pub fn remove_group_attrs(mut d: Doc, f: Facts) {
+    if f.attr_selectors || f.has_inherit { return }
+    for n in mut d.nodes {
+        if n.name != "g" { continue }
+        n.attrs.retain { a =>
+            match a.name {
+                "alignment-baseline" | "baseline-shift" | "clip" | "flood-color" | "flood-opacity" | "lighting-color"
+                | "overflow" | "stop-color" | "stop-opacity" | "text-overflow" | "vector-effect" => false,
+                _ => true,
+            }
+        }
+    }
+}
+
+/// `cleanupEnableBackground` for documents without filters, the only thing that could use it.
+pub fn remove_enable_background(mut d: Doc, f: Facts) {
+    if f.has_filter || f.attr_selectors { return }
+    for n in mut d.nodes { n.drop_attr("enable-background") }
+}
+
+/// `convertEllipseToCircle`.
+pub fn round_ellipses(mut d: Doc, f: Facts) {
+    if f.css || f.animated { return }
+    for n in mut d.nodes {
+        if n.name != "ellipse" || n.has("r") || n.has("style") { continue }
+        let radius: str = (n.attr("rx") ?? "").to_owned()
+        if radius.is_empty() || radius == "auto" || radius.ends_with("%") || radius != (n.attr("ry") ?? "") { continue }
+        n.name = "circle"
+        n.drop_attr("rx")
+        n.drop_attr("ry")
+        n.attrs.push(Attr { name: "r", value: move radius })
+    }
+}
+
+/// `convertPathData`, without moving transforms into the path.
+pub fn shorten_paths(mut d: Doc, f: Facts, u: Uses, digits: u64, scale: f64) {
+    if f.attr_selectors { return }
+    let i: u64 = 1
+    while i < d.nodes.len() {
+        let name: view str = d.nodes[i].name
+        if d.nodes[i].gone || (name != "path" && name != "glyph" && name != "missing-glyph") || has_animated_shape(d, i) {
+            i = d.after(i)
+            continue
+        }
+        let r: PathRules = PathRules { digits, marker: f.marker, slack: 0.02 / scale }
+        if f.stroke {
+            r.stroke = !(stroke_of(d, i, "stroke", f, u) == "none")
+            r.cap = f.cap
+            r.safe_z = !r.stroke || (stroke_of(d, i, "stroke-linecap", f, u) == "round" && stroke_of(d, i, "stroke-linejoin", f, u) == "round")
+        }
+        let k: u64 = 0
+        while k < d.nodes[i].attrs.len() {
+            if d.nodes[i].attrs[k].name == "d" {
+                if shorten_path(d.nodes[i].attrs[k].value, r) is .Some(s) { d.nodes[i].attrs[k].value = s.clone() }
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+/// The value of a stroke property on node `i`: its default if nothing sets it, "" if unknown.
+priv fn stroke_of(d: Doc, i: u64, name: str, f: Facts, u: Uses) -> str {
+    if f.css || f.animated { return "" }
+    match look_up(d, i, name, u, false) {
+        .Unset => style_default(name),
+        .Set { value } => value.clone(),
+        .Unknown => "",
+    }
+}
+
+/// Whether an animation inside node `i` replaces its `d`, which needs the same commands.
+priv fn has_animated_shape(d: Doc, i: u64) -> bool {
+    for k in i + 1..d.nodes[i].end {
+        if (d.nodes[k].attr("attributeName") ?? "") == "d" { return true }
+    }
+    false
+}
+
+/// `removeUnusedNS`: `xmlns:` declarations on the root that nothing uses.
+pub fn remove_unused_ns(mut d: Doc) {
+    let used: Set<str> = Set.new()
+    let root: u64 = 0
+    let i: u64 = 1
+    while i < d.nodes.len() {
+        if d.nodes[i].kind == .Element && !d.nodes[i].gone {
+            if root == 0 { root = i }
+            if prefix_of(d.nodes[i].name) is .Some(p) { let _ = used.insert(p.to_owned()) }
+            for a in d.nodes[i].attrs {
+                if prefix_of(a.name) is .Some(p) && p != "xmlns" { let _ = used.insert(p.to_owned()) }
+            }
+        }
+        i = d.after(i)
+    }
+    if root == 0 || d.nodes[root].name != "svg" { return }
+    d.nodes[root].attrs.retain { a => !a.name.starts_with("xmlns:") || used.contains(cut(a.name, 6, a.name.len())) }
+}
