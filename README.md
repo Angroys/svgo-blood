@@ -1,11 +1,11 @@
-# svgo-blood
+# svgo-blood: an SVGO alternative in Blood for minifying SVG files without Node.js
 
-Makes SVG files smaller without changing how they look. One small program, no Node.js. It is a port of the safest parts of [SVGO](https://github.com/svg/svgo) to [Blood](https://github.com/anomalyco/blood).
-
-Blood is pre-alpha, so expect to need the exact version below.
+svgo-blood is a standalone port of the safest parts of [SVGO](https://github.com/svg/svgo) to [Blood](https://github.com/anomalyco/blood) that makes SVG files smaller without Node.js. It is for developers who want a single native CLI program for common SVG cleanup steps without changing how drawings look. This first version is not a full copy of SVGO yet and is not connected to SVGO. Blood is pre-alpha, so building requires Blood 0.0.23.
 
 > **Not a full copy yet.** This first version does part of what SVGO does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -72,3 +72,17 @@ SVGO's default makes files about 5% smaller, as it does more.
 ## Credit and licence
 
 MIT, see [LICENSE](LICENSE). The steps are translated from SVGO, copyright Kir Belevich and contributors. This project isn't connected to SVGO.
+
+## Questions
+
+### Can svgo-blood replace SVGO right now?
+
+Not as a full replacement, because this first version implements only part of SVGO's default preset and runs on pre-alpha Blood 0.0.23. It is missing plugins such as `mergeStyles`, `inlineStyles`, `minifyStyles`, `cleanupIds`, `collapseGroups`, `convertTransform`, `mergePaths`, and all non-default plugins, as well as config files, `--datauri`, `--eol`, `--exclude`, and non-UTF-8 input. It fits workflows that only need the 18 supported default cleanup steps without Node.js.
+
+### How do svgo-blood speed and output size compare to SVGO?
+
+On a 443-file, 5.9 MB folder measured by this project on an Apple silicon Mac against SVGO 4.1.0, svgo-blood took 0.16 s and 55 MB of memory versus 1.19 s and 360 MB for SVGO with the same steps, or 1.64 s and 385 MB for SVGO's default preset. Start-up with `--version` took 2 ms and 2 MB compared to 115 ms and 75 MB for SVGO. The processed folder shrank to 2.37 MB with svgo-blood, 2.35 MB with SVGO on the same steps, and 2.24 MB with SVGO's default preset, which is about 5% smaller because it runs more steps.
+
+### How does svgo-blood avoid breaking SVG output compared to SVGO?
+
+It compares each rewritten path against the original and retries with more digits or leaves the path alone if endpoints or arcs move too far, and it leaves files untouched if the output is not smaller. This project checked 841 SVG files before and after with Skia and CairoSVG at 700 pixels (without a browser) and compared 2,444 path outlines, finding no dual-renderer differences at 7 digits and slight rounding differences in 12 of 400 random generated files at default precision.
